@@ -153,8 +153,13 @@ function continueSessionsDir(home, env) {
 }
 
 function teleagentUsersDir(home, env) {
-  const root = absoluteEnv(env.TELEAGENT_HOME, path.win32.join(home, '.local', 'share', 'TeleAgent'))
-  return path.win32.join(root, 'users')
+  // 上游 0.26.9 起路径解析为三级链：$TELEAGENT_HOME > $XDG_DATA_HOME/TeleAgent >
+  // ~/.local/share/TeleAgent（仅认绝对路径，与 zedThreadsDir / crush 的 XDG 口径一致）。
+  const override = env.TELEAGENT_HOME
+  if (override && isAbsoluteLike(override)) return path.win32.join(override, 'users')
+  const xdg = env.XDG_DATA_HOME
+  if (xdg && isAbsoluteLike(xdg)) return path.win32.join(xdg, 'TeleAgent', 'users')
+  return path.win32.join(home, '.local', 'share', 'TeleAgent', 'users')
 }
 
 function vibeUserDirs(home, env) {
@@ -934,9 +939,12 @@ export function createSources({ home = os.homedir(), env = process.env } = {}) {
     {
       id: 'teleagent',
       label: 'TeleAgent',
-      notes: '${TELEAGENT_HOME:-~/.local/share/TeleAgent}/users/<account>/teleagent.db（只报告）',
+      notes: 'TELEAGENT_HOME > XDG_DATA_HOME/TeleAgent > ~/.local/share/TeleAgent；users/<account>/teleagent.db（只报告）',
       roots: [teleagentUsersDir(home, env)],
       async collect(root) {
+        // 单账户故障隔离（对齐上游 0.26.9 的发现层语义）：某账户的库损坏/缺失只影响
+        // 该账户自己的条目——collectDb 只 stat 不打开库，坏库不会抛错拖垮同目录其他
+        // 账户；readdirOrNull 失败时返回 null，整个来源按「无会话」上报。
         const out = []
         out.push(...await collectDb(P.join(root, 'teleagent.db')))
         const accounts = await readdirOrNull(root)

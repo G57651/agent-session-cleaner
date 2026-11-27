@@ -82,6 +82,41 @@ test('relative environment values never become default roots', () => {
   assert.deepEqual(byId(sources, 'vibe').roots, ['C:\\Users\\tester\\.vibe\\logs\\session'])
 })
 
+// 上游 0.26.9：TeleAgent 路径解析三级链 $TELEAGENT_HOME > $XDG_DATA_HOME/TeleAgent >
+// ~/.local/share/TeleAgent（仅认绝对路径，与 zed / crush 的 XDG 口径一致）。
+test('teleagent: three-level path resolution (upstream 0.26.9)', () => {
+  // 1) 默认：无环境变量 → ~/.local/share/TeleAgent/users
+  const def = byId(createSources({ home: 'C:\\Users\\tester', env: {} }), 'teleagent')
+  assert.deepEqual(def.roots, ['C:\\Users\\tester\\.local\\share\\TeleAgent\\users'])
+
+  // 2) XDG_DATA_HOME 绝对路径 → 中间一级生效
+  const xdg = byId(
+    createSources({ home: 'C:\\Users\\tester', env: { XDG_DATA_HOME: 'D:\\data\\home' } }),
+    'teleagent',
+  )
+  assert.deepEqual(xdg.roots, ['D:\\data\\home\\TeleAgent\\users'])
+
+  // 3) TELEAGENT_HOME 优先于 XDG_DATA_HOME
+  const both = byId(
+    createSources({
+      home: 'C:\\Users\\tester',
+      env: { TELEAGENT_HOME: 'C:\\custom\\teleagent', XDG_DATA_HOME: 'D:\\data\\home' },
+    }),
+    'teleagent',
+  )
+  assert.deepEqual(both.roots, ['C:\\custom\\teleagent\\users'])
+
+  // 4) 相对路径 / 空串一律不认 → 回退默认
+  const rel = byId(
+    createSources({
+      home: 'C:\\Users\\tester',
+      env: { TELEAGENT_HOME: 'relative\\teleagent', XDG_DATA_HOME: './xdg' },
+    }),
+    'teleagent',
+  )
+  assert.deepEqual(rel.roots, ['C:\\Users\\tester\\.local\\share\\TeleAgent\\users'])
+})
+
 test('ZCode v2 任务台账跟随 setting.json 的 dataBaseDir', async () => {
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), 'asc-zcode-home-'))
   const dataBase = path.join(home, 'moved-data')

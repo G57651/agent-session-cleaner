@@ -206,7 +206,7 @@ npm run build:exe
 | MiMo Code | `~/.local/share/mimocode/mimocode.db` |
 | Kilo Code | `~/.local/share/kilo/kilo.db` |
 | ZCode | `~/.zcode/cli/db/db.sqlite` + `<dataBaseDir>/.zcode/v2/tasks-index.sqlite`（v2 任务台账，会话 = `tasks` 表一行） |
-| TeleAgent | `~/.local/share/TeleAgent/users/<account>/teleagent.db` |
+| TeleAgent | `$TELEAGENT_HOME` / `$XDG_DATA_HOME/TeleAgent` / `~/.local/share/TeleAgent` → `users/<account>/teleagent.db`（三级解析，仅认绝对路径） |
 | Goose | `sessions/sessions.db`（平台数据目录） |
 | Zed | `threads/threads.db`（平台数据目录） |
 | Crush | 用户级 `projects.json` → `<project>/.crush/crush.db` |
@@ -254,6 +254,9 @@ node bin/engine.mjs log --limit 20
 与 dsh-chat-import 的关系：
 
 - 来源路径、文件/目录布局、侧车索引、子代理过滤规则来自它的 discovery registry；
+- 发现层同步到上游 **0.26.9**（TeleAgent 三级路径链）；0.26.9 的其余修复属导入/转换层
+  （豆包协议键漂移、V8 反序列化、Codex 信封扫描、opencode V2 缺 `model` 列），
+  本软件为发现+清理层不涉及；库内会话列表走 `SELECT *` + 列探测，缺列天然容忍
 - 去掉了 DSH 宿主依赖（`ctx.fs`、`dsh-tools`、面板/命令注册），换成 Node 原生 `fs`；
 - 保留「只读发现 + 有界读取」的思想：界面只需要标题/项目，读头尾、索引文件和 SQLite 摘要，不解析完整消息正文；
 - 会话标题优先读显式标题记录、`meta.json`、`session_index.jsonl`、`sessions.json`、`.titles.json`、`annotations/*.pbtxt`、SQLite `session.title`；实在没有才回退首条 user 文本或 session id；

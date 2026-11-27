@@ -3,9 +3,10 @@
 This project adapts the source-discovery knowledge of **dsh-chat-import**.
 
 - Upstream: https://github.com/Nwflower/dsh-chat-import
-- Version referenced: 0.26.8 (2026-11-18 source snapshot; last full sync 2026-11-23,
-  bringing 0.26.5–0.26.8 discovery changes: Codex `.jsonl.zst` compressed archives,
-  openCoWork / NextCoWork, JCode, and Cherry Studio sources)
+- Version referenced: 0.26.9 (2026-11-23 source snapshot; discovery sync covers
+  0.26.5–0.26.9: Codex `.jsonl.zst` compressed archives, openCoWork / NextCoWork,
+  JCode, and Cherry Studio sources, plus the TeleAgent three-level path chain
+  `$TELEAGENT_HOME` > `$XDG_DATA_HOME/TeleAgent` > `~/.local/share/TeleAgent`)
 - License: MIT
 - Copyright (c) 2026 Nwflower
 - Copyright (c) 2026 Scarlett

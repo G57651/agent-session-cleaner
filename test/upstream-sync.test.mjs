@@ -1,4 +1,4 @@
-// 上游 dsh-chat-import 0.26.5–0.26.8 同步：Codex 压缩归档 + 三个新来源。
+// 上游 dsh-chat-import 0.26.5–0.26.9 同步：Codex 压缩归档 + 三个新来源 + TeleAgent 路径三级链。
 // 规则逐条对应上游 changelog，与 path-audit.test.mjs 同风格。
 
 import test from 'node:test'
@@ -149,4 +149,34 @@ test('opencowork / jcode / cherrystudio 均已注册进来源表', () => {
   for (const id of ['opencowork', 'jcode', 'cherrystudio']) {
     assert.ok(ids.includes(id), id + ' registered')
   }
+})
+
+// ---- TeleAgent 路径三级链（上游 0.26.9）----
+// 发现层与导入层共用 $TELEAGENT_HOME > $XDG_DATA_HOME/TeleAgent > ~/.local/share/TeleAgent
+// （仅认绝对路径）的解析；单账户库损坏只影响该账户（collectDb 只 stat 不打开库，
+// 坏库不会抛错拖垮同目录其他账户）。本软件是发现+清理层，上游 0.26.9 的导入/转换层
+// 修复（豆包协议键漂移、V8 反序列化引用表、Codex 信封扫描、opencode V2 缺 model 列）
+// 不适用：豆包库只报告大小；opencode V2 列表走 SELECT * + 列探测，缺列天然容忍。
+test('teleagent: 三级路径链 XDG_DATA_HOME 中间级（上游 0.26.9）', async () => {
+  const { home, env } = await makeWinHome()
+  const teleagentOf = (e) =>
+    createSources({ platform: 'win32', home, env: { ...env, ...e } })
+      .find((s) => s.id === 'teleagent')
+  const defaultRoot = home + '\\.local\\share\\TeleAgent\\users'
+  // 默认无环境变量 → 数据根默认落点
+  assert.deepEqual(teleagentOf({}).roots, [defaultRoot])
+  // XDG_DATA_HOME 为绝对路径 → 中间级接管数据根
+  assert.deepEqual(
+    teleagentOf({ XDG_DATA_HOME: 'D:\\xdg-data' }).roots,
+    ['D:\\xdg-data\\TeleAgent\\users'],
+  )
+  // TELEAGENT_HOME 优先级最高；相对路径 / 空串一律不认
+  assert.deepEqual(
+    teleagentOf({ TELEAGENT_HOME: 'E:\\ta', XDG_DATA_HOME: 'D:\\xdg-data' }).roots,
+    ['E:\\ta\\users'],
+  )
+  assert.deepEqual(
+    teleagentOf({ TELEAGENT_HOME: 'ta-only', XDG_DATA_HOME: './nope' }).roots,
+    [defaultRoot],
+  )
 })
