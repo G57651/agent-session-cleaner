@@ -1,5 +1,9 @@
 # Agent Session Cleaner
 
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows11&logoColor=white)
+![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933)
+![License](https://img.shields.io/github/license/G57651/agent-session-cleaner)
+
 把 [dsh-chat-import](https://github.com/Nwflower/dsh-chat-import) 的「本地会话发现层」抽出来，做成一个**独立、可安全清理 Windows 上 AI agent 会话数据**的图形界面工具。
 
 - Windows：双击即用（已在本机实测）
@@ -113,6 +117,7 @@ npm run build:exe
 
 **切换位置时会自动搬迁已有数据**：旧备份目录里的整库备份、旧日志目录里的 `activity-*.jsonl`、旧隔离区里的批次都会移动到新目录，旧设置文件在写入新位置后删除。目标目录已存在同名条目时**不覆盖**、跳过并在界面上提示；跨盘符也能搬（复制后删除）。每次迁移的行数与起止路径都会写入窗口日志。
 清理、恢复、清空隔离区都会使用新位置（若新位置查不到备份或隔离批次，会回退到默认位置查找）。
+
 ## 5. 运行日志（设置）
 
 软件默认开启「运行日志」：每次**删除**（隔离 / 库内会话删除 / 清空隔离区）和每次**恢复**（文件批次 / 库内会话）都会自动追加一条 JSONL 记录，按月分文件。
@@ -130,7 +135,7 @@ npm run build:exe
 
 ---
 
-## 4. 安全模型
+## 6. 安全模型
 
 这不是 `rm -rf ~/.claude` 之类的脚本。每一层都有约束：
 
@@ -164,7 +169,7 @@ npm run build:exe
 
 ---
 
-## 5. 它扫哪些路径
+## 7. 它扫哪些路径
 
 路径知识来自 `dsh-chat-import` 的 source registry，并做了清理场景的简化。核心来源：
 
@@ -218,7 +223,7 @@ npm run build:exe
 
 ---
 
-## 6. 架构
+## 8. 架构
 
 ```text
 dist/AgentSessionCleaner.exe      唯一的用户入口（自包含 GUI，内置 Node 运行时 + WPF 脚本 + 引擎）
@@ -266,7 +271,7 @@ node bin/engine.mjs log --limit 20
 
 ---
 
-## 7. Windows 状态
+## 9. Windows 状态
 
 已实现（本机实测）：
 
@@ -284,7 +289,7 @@ node bin/engine.mjs log --limit 20
 
 ---
 
-## 8. 开发与测试
+## 10. 开发与测试
 
 ```bash
 node --test        # 全部测试在临时目录里跑，不会碰真实 agent 数据
@@ -320,9 +325,9 @@ collect: (root) => collectDirs(root, {
 
 ---
 
-## 9. 已知限制
+## 11. 已知限制
 
-## TRAE 宝（solo-lite）
+### TRAE 宝（solo-lite）
 
 TRAE 宝没有独立会话目录，它的数据分三处：
 
@@ -339,7 +344,7 @@ TRAE 宝没有独立会话目录，它的数据分三处：
 已转 64px PNG 打包进 GUI。会话字段名兼容新旧两代：旧版 `chat_session_id` / `title` / `updated_at`，
 新版 `sessionId` / `name` / `updateAt`。
 
-## Trae 加密会话库（整库处理）
+### Trae 加密会话库（整库处理）
 
 Trae 新版（本机 Trae CN）把会话正文迁到 `%APPDATA%\<Trae>\ModularData\ai-agent\database.db`，
 该文件**已加密**（熵 ≈ 8.0 bits/byte，非 SQLite），外部无法解析出单个会话。
@@ -378,6 +383,6 @@ Trae 新版（本机 Trae CN）把会话正文迁到 `%APPDATA%\<Trae>\ModularDa
 
 ---
 
-## 10. 许可
+## 12. 许可
 
 MIT。路径布局与来源发现思路改编自 [dsh-chat-import](https://github.com/Nwflower/dsh-chat-import)（MIT, Copyright (c) 2026 Nwflower / Scarlett），详见 `NOTICE.md`。

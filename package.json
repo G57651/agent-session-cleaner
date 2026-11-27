@@ -16,5 +16,19 @@
   "license": "MIT",
   "devDependencies": {
     "esbuild": "^0.28.2"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/G57651/agent-session-cleaner.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "cleanup",
+    "windows",
+    "wpf",
+    "sessions",
+    "privacy"
+  ]
 }
