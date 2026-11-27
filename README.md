@@ -15,6 +15,8 @@
 
 ## 0. 发布物
 
+从 [Releases](https://github.com/G57651/agent-session-cleaner/releases/latest) 下载最新 `AgentSessionCleaner.exe`，或用 `npm run build:exe` 从源码自行生成。
+
 `dist\AgentSessionCleaner.exe`（约 38 MB）是完整发布物：
 
 - 单文件、双击直接打开 GUI，不弹黑框；
