@@ -1,0 +1,7 @@
+node_modules/
+work/
+dist/
+.DS_Store
+*.log
+reports/*.html
+!reports/.gitkeep

@@ -1,0 +1,20 @@
+{
+  "name": "agent-session-cleaner",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "GUI cleanup tool for local AI agent session data (Windows). Path registry adapted from dsh-chat-import.",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test",
+    "build:gui": "node ./scripts/make-gui.mjs",
+    "build:exe": "node ./scripts/build-exe.mjs",
+    "icon": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-icon.ps1"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
