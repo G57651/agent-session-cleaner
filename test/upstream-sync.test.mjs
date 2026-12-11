@@ -1,4 +1,5 @@
-// 上游 dsh-chat-import 0.26.5–0.26.9 同步：Codex 压缩归档 + 三个新来源 + TeleAgent 路径三级链。
+// 上游 dsh-chat-import 0.26.5–0.26.10 同步：Codex 压缩归档 + 三个新来源 + TeleAgent 路径三级链
+// + Trae CN 加密库（上游 0.26.10 单列 trae-cn 来源，我们的 trae 来源按清理场景收成超集）。
 // 规则逐条对应上游 changelog，与 path-audit.test.mjs 同风格。
 
 import test from 'node:test'
@@ -149,6 +150,31 @@ test('opencowork / jcode / cherrystudio 均已注册进来源表', () => {
   for (const id of ['opencowork', 'jcode', 'cherrystudio']) {
     assert.ok(ids.includes(id), id + ' registered')
   }
+})
+
+// ---- Trae CN 加密库（上游 0.26.10）----
+// 上游 0.26.10 起对 %APPDATA%\<Trae CN|TRAE SOLO CN>\ModularData\ai-agent\database.db
+// 单列 trae-cn 来源（SQLCipher v4，只收库本体）。我们的 trae 来源把同一目录收成
+// 超集：加密库 + WAL 边车 + snapshot/inbox 会话目录，按「加密库·整库」只报告、
+// 不进按会话拆分。
+test('trae: ModularData 加密库与 WAL 边车被 trae 来源认领（上游 0.26.10 锚定）', async () => {
+  const { home, env } = await makeWinHome()
+  const appData = env.APPDATA
+  const userRoot = path.join(appData, 'Trae CN', 'User')
+  await fsp.mkdir(path.join(userRoot, 'globalStorage'), { recursive: true })
+  const agentDir = path.join(appData, 'Trae CN', 'ModularData', 'ai-agent')
+  await fsp.mkdir(agentDir, { recursive: true })
+  const fakeEncrypted = Buffer.alloc(4096)
+  for (let i = 0; i < fakeEncrypted.length; i += 1) fakeEncrypted[i] = (i * 37 + 11) % 256
+  await fsp.writeFile(path.join(agentDir, 'database.db'), fakeEncrypted)
+  await fsp.writeFile(path.join(agentDir, 'database.db-wal'), fakeEncrypted.subarray(0, 512))
+
+  const result = await scan({ home, platform: 'win32', env, all: true })
+  const dbArtifacts = result.artifacts.filter((a) => a.source === 'trae' && a.kind === 'db')
+  assert.ok(dbArtifacts.length >= 1, 'encrypted db claimed by trae source')
+  const encDb = dbArtifacts.find((a) => a.paths.some((p) => p.endsWith('database.db')))
+  assert.ok(encDb, 'database.db discovered')
+  assert.ok(encDb.paths.some((p) => p.endsWith('database.db-wal')), 'WAL sidecar claimed together')
 })
 
 // ---- TeleAgent 路径三级链（上游 0.26.9）----

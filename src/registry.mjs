@@ -965,8 +965,10 @@ export function createSources({ home = os.homedir(), env = process.env } = {}) {
       async collect(root) {
         const out = await collectVscodeStateDbs(root)
         // Trae 新版把会话正文迁到 <用户数据>\ModularData\ai-agent\：
-        //   database.db（加密，熵≈8.0，非 SQLite）、database.db-wal、snapshot\<会话id>、inbox\<会话id>
-        // state.vscdb 里只剩 chatHistoryNeedToBeMigrated 残标，上游插件也未覆盖这里。
+        //   database.db（SQLCipher v4 加密，非 SQLite）、database.db-wal、snapshot\<会话id>、inbox\<会话id>
+        // state.vscdb 里只剩 chatHistoryNeedToBeMigrated 残标。
+        // 上游 0.26.10 起对同一路径单列了 trae-cn 来源（只收 database.db 本体）；
+        // 这里按清理场景收成超集：WAL 边车 + 快照/inbox 目录，一并进隔离区。
         const userData = path.win32.dirname(root)
         out.push(...await collectTraeAgentData(userData))
         // TRAE 宝（solo-lite）已并入 TRAE CN：它的会话元数据（state.vscdb 的

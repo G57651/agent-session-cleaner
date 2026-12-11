@@ -3,10 +3,13 @@
 This project adapts the source-discovery knowledge of **dsh-chat-import**.
 
 - Upstream: https://github.com/Nwflower/dsh-chat-import
-- Version referenced: 0.26.9 (2026-11-23 source snapshot; discovery sync covers
-  0.26.5–0.26.9: Codex `.jsonl.zst` compressed archives, openCoWork / NextCoWork,
-  JCode, and Cherry Studio sources, plus the TeleAgent three-level path chain
-  `$TELEAGENT_HOME` > `$XDG_DATA_HOME/TeleAgent` > `~/.local/share/TeleAgent`)
+- Version referenced: 0.26.10 (2026-12-09 source snapshot; discovery sync covers
+  0.26.5–0.26.10: Codex `.jsonl.zst` compressed archives, openCoWork / NextCoWork,
+  JCode, and Cherry Studio sources, the TeleAgent three-level path chain
+  `$TELEAGENT_HOME` > `$XDG_DATA_HOME/TeleAgent` > `~/.local/share/TeleAgent`, and
+  the Trae CN `ModularData/ai-agent/database.db` encrypted store, which our `trae`
+  source already claims as a superset: the DB plus its WAL sidecar and the
+  snapshot / inbox session directories)
 - License: MIT
 - Copyright (c) 2026 Nwflower
 - Copyright (c) 2026 Scarlett
