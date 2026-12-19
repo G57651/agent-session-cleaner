@@ -1,12 +1,11 @@
 // Discovery + measurement. Nothing here deletes or moves anything.
 
-import fs from 'node:fs'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createSources, createAuxArtifacts } from './registry.mjs'
-import { collectAuxPath } from './collect.mjs'
-import { SKIP_DIRS, lstatOrNull, mapLimit, readdirOrNull, stableId } from './util.mjs'
+import { collectAuxPath, sessionStemOf } from './collect.mjs'
+import { SKIP_DIRS, isInside, lstatOrNull, readdirOrNull, stableId } from './util.mjs'
 
 const KIND_LABELS = {
   session: 'sessions',
@@ -15,11 +14,11 @@ const KIND_LABELS = {
   aux: 'logs/caches',
 }
 
-// 扫描是 I/O 密集的：逐个 stat/测量目录时，机械盘和杀毒过滤驱动会把
-// 一次扫描拖到几十秒。8 路并发在 SSD 上收益明显，也不会压垮旧硬盘。
-const SCAN_CONCURRENCY = 8
+// A session written within this window is probably the live session of a
+// running agent — hidden unless 包含活跃会话 (--force) is checked.
+export const ACTIVE_WINDOW_MS = 10 * 60 * 1000
 
-async function measureDir(dir, { includeSkipped = false } = {}) {
+async function measureDir(dir) {
   let size = 0
   let mtime = 0
   let files = 0
@@ -36,8 +35,7 @@ async function measureDir(dir, { includeSkipped = false } = {}) {
       if (entry.isSymbolicLink()) continue
       const full = path.join(current, entry.name)
       if (entry.isDirectory()) {
-        // 会话快照/仓库目录里 .git 才是主体，不能被通用忽略表跳过
-        if (!includeSkipped && SKIP_DIRS.has(entry.name)) continue
+        if (SKIP_DIRS.has(entry.name)) continue
         const st = await lstatOrNull(full)
         if (st) mtime = Math.max(mtime, st.mtimeMs)
         stack.push(full)
@@ -54,7 +52,7 @@ async function measureDir(dir, { includeSkipped = false } = {}) {
   return { size, mtime, files, recentLock }
 }
 
-async function measureArtifact(artifact) {
+export async function measureArtifact(artifact, platform = process.platform) {
   const paths = [...new Set((artifact.paths || []).map((p) => path.resolve(p)))]
   if (paths.length === 0) return null
   let size = 0
@@ -65,19 +63,9 @@ async function measureArtifact(artifact) {
   let primaryMissing = false
   let recentLock = false
   const existingPaths = []
-  // 目录 path 会覆盖其内部文件的测量：bundle 伴随文件若在目录内，跳过避免双计
+  // 目录路径先登记：目录内/目录之下的文件路径由目录"覆盖"，不再单独计量
+  // （防止 bundle 伴随文件被双计）。
   const dirPaths = []
-  for (const p of paths) {
-    try { if (fs.statSync(p).isDirectory()) dirPaths.push(p) } catch { }
-  }
-  const coveredByDir = (p) => {
-    const pn = p.toLowerCase()
-    return dirPaths.some((d) => {
-      const dn = d.toLowerCase()
-      return pn.startsWith(dn.endsWith('\\') ? dn : dn + '\\')
-    })
-  }
-
   for (const target of paths) {
     const st = await lstatOrNull(target)
     if (!st) {
@@ -90,77 +78,122 @@ async function measureArtifact(artifact) {
       symlinks++
       continue
     }
-    if (coveredByDir(target)) continue // 已被目录 path 计入，跳过防双计
     if (st.isDirectory()) {
-      // 快照/仓库类工件要把 .git 等通常忽略的目录也算进去，否则体积显示为 0
-      const measured = await measureDir(target, { includeSkipped: artifact.role === 'snapshot' || artifact.role === 'inbox' })
+      dirPaths.push(target)
+    }
+  }
+  const coveredByDir = (target) => dirPaths.some((d) => isInside(d, target, platform))
+
+  for (const target of paths) {
+    const st = await lstatOrNull(target)
+    if (!st) continue
+    if (st.isSymbolicLink()) continue
+    if (st.isDirectory()) {
+      const measured = await measureDir(target)
       size += measured.size
       fileCount += measured.files
       mtime = Math.max(mtime, measured.mtime)
       recentLock ||= measured.recentLock
     } else if (st.isFile()) {
+      if (coveredByDir(target)) continue
       size += st.size
       fileCount++
       mtime = Math.max(mtime, st.mtimeMs)
     }
   }
 
-  if (primaryMissing) return null
+  // identity：采集器为"同一个会话有多种落盘形态 / 副本"指定的稳定身份（见 registry 的
+  // Codex 分页 / Qwen 副本）。id 从它派生而不是从 primary——primary 会随哪一份更新
+  // 而变（Codex 把 rollout 压缩成 .zst 之后路径就变了），受保护标记、日志关联都按 id
+  // 存，跟着变会让保护失效。字段本身只在这里用，不外传。
+  const { identity, transcriptFiles, ...rest } = artifact
+  // primary 在采集与计量之间消失：带 identity 的多文件会话（Codex 分页链 / Qwen 副本）
+  // 用第一个仍存在的文件顶上——Codex 归档时先写出 .zst 再删明文，正撞上这一瞬的话，
+  // 整条会话这一次扫描就从界面上消失了。id 取自 identity，不受影响。其余工件（如库
+  // 文件与它的 -wal 侧车）主文件没了就不是原来那个东西，照旧丢弃，等下一次扫描。
+  const substitute = primaryMissing && identity && existingPaths.length > 0 ? existingPaths[0] : null
+  if (primaryMissing && !substitute) return null
+  if (substitute) {
+    rest.primary = substitute
+    rest.sessionId = sessionStemOf(substitute)
+  }
   const ageDays = mtime > 0 ? (Date.now() - mtime) / 86_400_000 : Number.POSITIVE_INFINITY
   const kind = artifact.kind === 'session' && artifact.role === 'subagent' ? 'subagent' : artifact.kind
-  // solo-lite 会话多条记录共用同一个 state.vscdb 作 primary：id 必须带 sessionId
-  //（与 inventory 的算法完全一致，含空 sessionId 时也追加 #，否则 clean 的 freshById 匹配不到）；
-  // sizeBytes 置 0，否则 N 条元数据会把整个库的体积重复计入 TRAE 宝 父项与 summary。
-  const isSoloLite = artifact.role === 'solo-lite-session'
-  const idKey = isSoloLite
-    ? String(artifact.primary) + '#' + (artifact.sessionId || '')
-    : String(artifact.primary)
+  const id = stableId(rest.source || '', String(identity || rest.primary))
+  // aliasIds：带 identity 的工件，旧版本按"每个文件一个 id"给它的每个文件各发过
+  // 一个 id。受保护清单按 id 存——在那之前标记过保护的会话，不能因为 id 口径变了
+  // 就悄悄失去保护。匹配与取消保护都认这组旧 id（isProtectedArtifact / protect --off）。
+  const aliasIds = identity
+    ? [...new Set(paths.map((p) => stableId(rest.source || '', p)))].filter((alias) => alias !== id)
+    : []
+  // transcriptFiles：采集器声明的记录来源（一个会话多份落盘时每页 / 每份只读一份）。
+  // 只保留仍存在的，与 paths 同口径；顶替 primary 时声明已不可靠，退回全量读取。
+  const transcripts = substitute ? []
+    : (transcriptFiles || []).map((p) => path.resolve(p)).filter((p) => existingPaths.includes(p))
+  // Activity signals for file sessions: an explicit recent .lock, or the
+  // transcript itself written inside the active window (most CLI agents keep
+  // no .lock — the JSONL mtime is the only live signal). Aux dirs and shared
+  // DB files are written constantly by design and are never "active".
+  // 例外是整库清理来源（Trae state.vscdb / Doubao LevelDB）：库文件刚被写入
+  // 说明对应应用正在运行，此刻把整库搬走等于运行中抽走它的状态存储。
+  // mtime 已含 -wal 侧车与目录内全部文件，WAL 模式的写入同样能测到。
+  const wholeFileLive = kind === 'db' && artifact.dbFileCleanable === true
+  const recentlyWritten = mtime > 0 && (Date.now() - mtime) < ACTIVE_WINDOW_MS
+  const active = (kind === 'session' || kind === 'subagent' || wholeFileLive)
+    && (recentLock || recentlyWritten)
   return {
-    ...artifact,
+    ...rest,
     kind,
-    id: stableId(artifact.source || '', idKey),
+    id,
+    ...(aliasIds.length > 0 ? { aliasIds } : {}),
+    ...(transcripts.length > 0 ? { transcriptFiles: transcripts } : {}),
     paths: existingPaths,
-    sizeBytes: isSoloLite ? 0 : size,
-    fileCount: isSoloLite ? 0 : fileCount,
+    sizeBytes: size,
+    fileCount,
     mtimeMs: mtime,
     ageDays,
     unsafe: symlinks > 0 || Boolean(artifact.unsafe),
     recentLock,
+    active,
     missingPaths: missing,
   }
+}
+
+/** 工件是否在受保护清单里：认当前 id，也认它任一文件在旧口径（每个文件一个 id）
+ *  下的 id（aliasIds，见 measureArtifact）。 */
+export function isProtectedArtifact(artifact, protectedSet) {
+  if (!protectedSet) return false
+  if (protectedSet.has(artifact.id)) return true
+  return Boolean(artifact.aliasIds && artifact.aliasIds.some((alias) => protectedSet.has(alias)))
 }
 
 function dedupeArtifacts(artifacts) {
   const byKey = new Map()
   for (const artifact of artifacts) {
-    // solo-lite 会话元数据等多条记录共用同一个库文件作 primary，key 需带上 sessionId，
-    // 否则会被误判为重复而合并成一条。
-    const perSession = artifact.role === 'solo-lite-session' && artifact.sessionId
-    const key = perSession
-      ? `${artifact.source}|${path.resolve(artifact.primary)}#${artifact.sessionId}`
-      : `${artifact.source}|${path.resolve(artifact.primary)}`
+    const key = `${artifact.source}|${path.resolve(artifact.primary)}`
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, artifact)
       continue
     }
-    const addedPaths = artifact.paths.filter((p) => !existing.paths.includes(p))
-    if (addedPaths.length === 0) continue // 完全相同的重复工件（多 root 探测同一库）：丢弃，不累加体积
-    for (const p of addedPaths) existing.paths.push(p)
-    // 部分重叠（bundle 伴随文件）才累加体积；完全相同已在上面丢弃
-    existing.sizeBytes += artifact.sizeBytes
-    existing.fileCount += artifact.fileCount
+    // Same source + same primary path = the same file collected twice (e.g.
+    // Cline probes one sessions.db from several roots). Keep the first
+    // artifact's measurements — summing would inflate sizes 3-4×.
+    for (const p of artifact.paths) {
+      if (!existing.paths.includes(p)) existing.paths.push(p)
+    }
+    existing.sizeBytes = Math.max(existing.sizeBytes, artifact.sizeBytes)
+    existing.fileCount = Math.max(existing.fileCount, artifact.fileCount)
     existing.mtimeMs = Math.max(existing.mtimeMs, artifact.mtimeMs)
     existing.ageDays = Math.min(existing.ageDays, artifact.ageDays)
   }
   return [...byKey.values()]
 }
 
-export function allowedKinds({ includeSubagents = false, includeAux = false, includeJunk = false } = {}) {
+export function allowedKinds({ includeSubagents = false, includeAux = false } = {}) {
   const kinds = new Set(['session'])
   if (includeSubagents) kinds.add('subagent')
   if (includeAux) kinds.add('aux')
-  if (includeJunk) kinds.add('junk')
   return kinds
 }
 
@@ -172,18 +205,28 @@ export function selectCandidates(artifacts, opts = {}) {
     toolFilter = null,
     force = false,
     includeIndexed = false,
+    protectedIds = null,
   } = opts
   const kinds = allowedKinds(opts)
   const tools = toolFilter ? new Set(toolFilter) : null
+  const protectedSet = Array.isArray(protectedIds) && protectedIds.length > 0
+    ? new Set(protectedIds.map(String)) : null
   return artifacts
     .filter((a) => {
-      if (a.kind === 'db') return false
-      if (!kinds.has(a.kind)) return false
+      // 受保护清单：永久不可选（用户在 GUI 右键标记，最高优先级）。
+      if (isProtectedArtifact(a, protectedSet)) return false
       if (a.unsafe) return false
-      // 活跃会话永远不进入候选（force 只控制是否在界面显示，不控制可否清理）
-      if (a.recentLock) return false
+      if (a.active && !force) return false
       if (a.indexed && !includeIndexed) return false
-      if (tools && !tools.has(a.source)) return false
+      // aux artifacts carry the owning client in agentId, so `--tool zcode`
+      // keeps ZCode's log dirs selectable alongside its sessions.
+      if (tools && !tools.has(a.agentId || a.source) && !tools.has('aux')) return false
+      // Shared DB files are report-only unless the source opts into whole-file
+      // cleaning (quarantine + restore; never an in-place rewrite); opted-in
+      // rows flow through the same age/size filters as everything else.
+      if (a.kind === 'db') {
+        if (!a.dbFileCleanable) return false
+      } else if (!kinds.has(a.kind)) return false
       if (!all) {
         if (a.ageDays < olderThanDays) return false
         if (a.sizeBytes < minSize) return false
@@ -236,10 +279,10 @@ export async function scan({
   minSize = 0,
   includeSubagents = false,
   includeAux = false,
-  includeJunk = false,
   all = false,
   force = false,
   includeIndexed = false,
+  protectedIds = null,
 } = {}) {
   const sources = createSources({ home, platform, env })
   const toolSet = toolFilter ? new Set(toolFilter) : null
@@ -266,28 +309,36 @@ export async function scan({
         errors.push({ source: source.id, root, error: err && err.message ? err.message : String(err) })
         continue
       }
-      const measured = await mapLimit(raw, SCAN_CONCURRENCY, async (artifact) => {
+      for (const artifact of raw) {
         artifact.source = source.id
         artifact.sourceLabel = source.label
-        artifact.sourceNotes = source.notes || ''
-        return await measureArtifact(artifact)
-      })
-      for (const item of measured) if (item) artifacts.push(item)
+        artifact.sourceNotes = source.notes
+        // Sources whose shared DB has no per-session path may still allow the
+        // DB FILE itself to be cleaned (quarantined wholesale, restorable).
+        artifact.dbFileCleanable = Boolean(source.dbFileCleanable)
+        const measured = await measureArtifact(artifact)
+        if (measured) artifacts.push(measured)
+      }
     }
   }
 
-  if (includeAux && (!toolSet || toolSet.has('aux'))) {
+  if (includeAux) {
     for (const candidate of createAuxArtifacts({ home, platform, env })) {
+      // A log dir joins its owning client (agentId), so `--tool zcode` keeps
+      // ZCode's logs visible; `--tool aux` still means "every log dir".
+      if (toolSet && !toolSet.has('aux') && !toolSet.has(candidate.agentId)) continue
       const raw = await collectAuxPath(candidate.path, { label: candidate.label })
-      const measured = await mapLimit(raw, SCAN_CONCURRENCY, async (artifact) => {
+      for (const artifact of raw) {
+        // Keep the physical source for scanning/safety, but expose the owning
+        // client as `agentId` so the GUI can merge logs into one ZCode/Qoder/DSH
+        // category instead of showing aux:<...> pseudo-agents.
         artifact.source = 'aux'
         artifact.sourceLabel = candidate.label
+        artifact.agentId = candidate.agentId || 'aux'
         artifact.sourceNotes = '日志 / 缓存（--include-aux 才会列出）'
-        // 归属 Agent：inventory 分组时归并到该 Agent 的标签页下
-        artifact.auxAgent = candidate.agent || null
-        return await measureArtifact(artifact)
-      })
-      for (const item of measured) if (item) artifacts.push(item)
+        const measured = await measureArtifact(artifact)
+        if (measured) artifacts.push(measured)
+      }
     }
   }
 
@@ -299,9 +350,9 @@ export async function scan({
     toolFilter,
     includeSubagents,
     includeAux,
-    includeJunk,
     force,
     includeIndexed,
+    protectedIds,
   })
 
   return {
@@ -314,10 +365,10 @@ export async function scan({
       minSize,
       includeSubagents,
       includeAux,
-      includeJunk,
       all,
       force,
       includeIndexed,
+      protectedIds,
     },
     sources: sources
       .filter((source) => !toolSet || toolSet.has(source.id))

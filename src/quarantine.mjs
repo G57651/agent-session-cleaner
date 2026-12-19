@@ -2,12 +2,14 @@
 // ~/.agent-session-cleaner/quarantine/<timestamp>/ with a manifest so every
 // action can be reversed.
 
-import { promises as fsp } from 'node:fs'
+import { constants as fsConstants, promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { lstatOrNull, isInside, pathApi, stableId, timestamp } from './util.mjs'
+import { lstatOrNull, isInside, pathApi, stableId, timestamp, writeFileAtomic } from './util.mjs'
 import { quarantineRoot, validateArtifact } from './safety.mjs'
+import { loadPrefs, quarantineDirPath } from './prefs.mjs'
+import { createSources, createAuxArtifacts } from './registry.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -38,6 +40,80 @@ async function uniquePath(candidate) {
   return dest
 }
 
+/** Real path of the nearest existing ancestor + the non-existing tail. Used for
+ * containment checks on paths that will be created by restore. */
+async function nearestExistingRealPath(value) {
+  let current = path.resolve(String(value))
+  const tail = []
+  for (;;) {
+    try {
+      const real = await fsp.realpath(current)
+      return path.join(real, ...tail.reverse())
+    } catch {
+      const parent = path.dirname(current)
+      if (parent === current) return null
+      tail.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+/** Lexically inside + realpath-inside. This blocks ancestors that are symlinks
+ * pointing outside the declared root. */
+async function assertRealContained(root, target, platform, label) {
+  const api = apiFor(platform)
+  const rootResolved = api.resolve(String(root))
+  const targetResolved = api.resolve(String(target))
+  if (targetResolved === rootResolved || !isInside(rootResolved, targetResolved, platform)) {
+    throw new Error(`${label}不在安全根内: ${targetResolved}`)
+  }
+  const rootReal = await fsp.realpath(rootResolved).catch(() => null)
+  if (!rootReal) throw new Error(`${label}的安全根不存在: ${rootResolved}`)
+  const targetReal = await nearestExistingRealPath(targetResolved)
+  if (!targetReal || targetReal === rootReal || !isInside(rootReal, targetReal, platform)) {
+    throw new Error(`${label}经符号链接逃逸安全根: ${targetResolved} -> ${targetReal || '?'}`)
+  }
+}
+
+async function movePathNoReplace(from, to) {
+  await fsp.mkdir(path.dirname(to), { recursive: true })
+  const st = await lstatOrNull(from)
+  if (!st) throw new Error(`源路径不存在: ${from}`)
+  if (st.isFile()) {
+    try {
+      await fsp.link(from, to)
+      await fsp.rm(from, { force: true })
+      return
+    } catch (err) {
+      if (err.code === 'EEXIST') throw err
+      if (err.code !== 'EXDEV' && err.code !== 'EPERM' && err.code !== 'ENOTSUP') throw err
+    }
+    await fsp.copyFile(from, to, fsConstants.COPYFILE_EXCL)
+    await fsp.utimes(to, st.atime, st.mtime).catch(() => {})
+    await fsp.rm(from, { force: true })
+    return
+  }
+  // Directories: cp with errorOnExist avoids replacing a path created while the
+  // restore was in flight. (rename would silently overwrite files.)
+  await fsp.cp(from, to, { recursive: true, force: false, errorOnExist: true, dereference: false })
+  await preserveTimes(from, to)
+  await fsp.rm(from, { recursive: true, force: true })
+}
+
+/** Recursively copy timestamps so a moved/restored session keeps its age
+ * (rename does this for free; the cross-volume copy path must do it manually,
+ * otherwise a restored transcript would look freshly written → "active"). */
+async function preserveTimes(from, to) {
+  const st = await lstatOrNull(from)
+  if (!st) return
+  await fsp.utimes(to, st.atime, st.mtime).catch(() => {})
+  if (!st.isDirectory()) return
+  const entries = await fsp.readdir(from, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries || []) {
+    await preserveTimes(path.join(from, entry.name), path.join(to, entry.name))
+  }
+}
+
 async function movePath(from, to) {
   await fsp.mkdir(path.dirname(to), { recursive: true })
   try {
@@ -46,118 +122,19 @@ async function movePath(from, to) {
   } catch (err) {
     if (err.code !== 'EXDEV') throw err
   }
-  // Cross-volume fallback: copy to a temp sibling first, then rename into place.
-  // 直接 cp 到最终名时，中途失败（磁盘满/权限）会在目标留下半截文件，卡死后续恢复重试。
-  const part = to + '.asc-part-' + process.pid
-  try {
-    await fsp.cp(from, part, { recursive: true, force: false, errorOnExist: true, dereference: false })
-    await fsp.rename(part, to)
-  } catch (err) {
-    try { await fsp.rm(part, { recursive: true, force: true }) } catch { }
-    throw err
-  }
+  // Cross-volume fallback: copy then remove the source.
+  await fsp.cp(from, to, { recursive: true, force: false, errorOnExist: true, dereference: false })
+  await preserveTimes(from, to)
   await fsp.rm(from, { recursive: true, force: true })
 }
 
-// Windows 上"目标被进程占用"的错误码：整目录 rename 会因目录内任一文件被打开而失败
-const BUSY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'])
-
-function busyError(target, err, detail = '') {
-  const e = new Error(
-    `目标被其他程序占用，无法移动: ${target}`
-    + `（请完全退出正在使用该目录的应用后重试${detail ? '；' + detail : ''}）`
-    + `: ${err.code || ''} ${err.message || ''}`.trim(),
-  )
-  e.code = 'ASC_BUSY'
-  return e
-}
-
-/**
- * 移动一个路径；整目录被占用时降级为"逐项移动"。
- *
- * 为什么需要：清理日志/缓存目录时，应用（如 WorkBuddy）正在往里面写滚动日志，
- * 目录里只要有文件被持有，整目录 rename 就一定 EPERM——哪怕其余文件都可移动。
- * 降级后能移走的移走，被锁定的文件跳过并上报，用户看到"部分完成"而不是全盘失败。
- *
- * @returns {{ moved: Array<{from:string,to:string}>, locked: Array<{path:string,code:string}> }}
- */
-async function movePathResilient(from, to, { api }) {
-  try {
-    await movePath(from, to)
-    return { moved: [{ from, to }], locked: [] }
-  } catch (err) {
-    const st = await lstatOrNull(from)
-    if (!BUSY_CODES.has(err.code) || !st || !st.isDirectory()) {
-      if (BUSY_CODES.has(err.code)) throw busyError(from, err)
-      throw err
-    }
-    // 目录被占用：逐文件移动，跳过硬锁定的项
-    const moved = []
-    const locked = []
-    const walk = async (relDir) => {
-      const srcDir = relDir ? api.join(from, relDir) : from
-      let entries
-      try {
-        entries = await fsp.readdir(srcDir, { withFileTypes: true })
-      } catch (e) {
-        locked.push({ path: srcDir, code: e.code || 'EACCES' })
-        return
-      }
-      for (const entry of entries) {
-        const src = api.join(srcDir, entry.name)
-        const relChild = relDir ? api.join(relDir, entry.name) : entry.name
-        const dst = api.join(to, relChild)
-        if (entry.isDirectory() && !entry.isSymbolicLink()) { await walk(relChild); continue }
-        try {
-          await fsp.mkdir(api.dirname(dst), { recursive: true })
-          await fsp.rename(src, dst)
-          moved.push({ from: src, to: dst })
-        } catch (e) {
-          if (BUSY_CODES.has(e.code) || e.code === 'ENOENT') {
-            locked.push({ path: src, code: e.code })
-          } else {
-            throw e
-          }
-        }
-      }
-    }
-    try {
-      await walk('')
-    } catch (e) {
-      // 逐项移动中途遇到非占用类错误（磁盘满、权限拒绝）：搬回已移动的，保持源目录完整
-      await rollbackMoves(moved)
-      throw e
-    }
-    // 全部文件都被占用：整体失败，交由调用方决定是跳过该条目还是报错
-    if (moved.length === 0) throw busyError(from, err, `${locked.length} 个文件均被占用`)
-    // 清掉源侧已空的目录（自底向上；仍被占用/非空的忽略）
-    await pruneEmptyDirs(from, api)
-    return { moved, locked }
-  }
-}
-
-/** 自底向上删除空目录（尽力而为，不抛错）。 */
-async function pruneEmptyDirs(dir, api) {
-  let entries
-  try {
-    entries = await fsp.readdir(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const entry of entries) {
-    if (entry.isDirectory() && !entry.isSymbolicLink()) await pruneEmptyDirs(api.join(dir, entry.name), api)
-  }
-  try {
-    const left = await fsp.readdir(dir)
-    if (left.length === 0) await fsp.rmdir(dir)
-  } catch { /* 非空/被占用：保留 */ }
-}
-
 async function writeJsonAtomic(file, value) {
-  await fsp.mkdir(path.dirname(file), { recursive: true })
-  const temp = `${file}.tmp-${process.pid}-${Date.now()}`
-  await fsp.writeFile(temp, JSON.stringify(value, null, 2) + '\n')
-  await fsp.rename(temp, file)
+  await writeFileAtomic(file, JSON.stringify(value, null, 2) + '\n')
+}
+
+async function moveToMacTrash(target) {
+  const escaped = String(target).replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+  await execFileAsync('osascript', ['-e', `tell application "Finder" to delete POSIX file "${escaped}"`])
 }
 
 async function moveToWindowsRecycleBin(target) {
@@ -171,18 +148,28 @@ async function moveToWindowsRecycleBin(target) {
   await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
 }
 
-async function moveToTrash(target) {
-  return moveToWindowsRecycleBin(target)
+async function moveToLinuxTrash(target) {
+  await execFileAsync('gio', ['trash', target])
 }
 
+async function moveToTrash(target, platform) {
+  if (platform === 'darwin') return moveToMacTrash(target)
+  if (platform === 'win32') return moveToWindowsRecycleBin(target)
+  return moveToLinuxTrash(target)
+}
+
+/** 把已搬移的步骤逆序搬回。尽力而为：原路径被重新占用、跨盘复制失败等都会
+ *  让个别步骤搬不回去（返回这些步骤），调用方必须据此决定批次目录的去留。 */
 async function rollbackMoves(moved) {
+  const failed = []
   for (const step of [...moved].reverse()) {
     try {
       await movePath(step.to, step.from)
     } catch {
-      // Best effort; the manifest still records where the data went.
+      failed.push(step)
     }
   }
+  return failed
 }
 
 /**
@@ -193,18 +180,21 @@ export async function quarantineArtifacts(artifacts, {
   home,
   platform = process.platform,
   mode = 'quarantine',
-  rootDir = null,
+  onProgress = null,
 } = {}) {
   if (!['quarantine', 'trash', 'permanent'].includes(mode)) {
     throw new Error(`未知清理模式: ${mode}`)
   }
   const api = apiFor(platform)
-  const base = rootDir ? api.resolve(String(rootDir)) : quarantineRoot(home, platform)
+  const prefs = await loadPrefs(home)
+  const base = quarantineRoot(home, platform)
   const batchId = timestamp()
   const isHistoryOnly = mode !== 'quarantine'
   const batchDir = isHistoryOnly
     ? api.join(base, 'history', batchId)
-    : api.join(base, 'quarantine', batchId)
+    : api.join(prefs.quarantineDir
+        ? path.resolve(prefs.quarantineDir)
+        : api.join(base, 'quarantine'), batchId)
   const manifestPath = api.join(batchDir, 'manifest.json')
   const manifest = {
     version: 1,
@@ -217,93 +207,106 @@ export async function quarantineArtifacts(artifacts, {
   }
 
   await fsp.mkdir(batchDir, { recursive: true })
-
-  // 被占用而未能移动的文件总数（降级移动时累计），供调用方提示用户
-  let lockedCount = 0
-  // 完全被占用、整条跳过的条目
-  const skippedBusy = []
-
-  for (const artifact of artifacts) {
-    if (artifact.kind === 'db') {
-      throw new Error(`共享数据库不支持自动清理（只报告）: ${artifact.primary}`)
-    }
-    await validateArtifact(artifact, { platform })
-    const item = {
-      id: artifact.id || stableId(artifact.source || '', String(artifact.primary)),
-      source: artifact.source,
-      sourceLabel: artifact.sourceLabel || artifact.source,
-      kind: artifact.kind,
-      sizeBytes: artifact.sizeBytes,
-      mtimeMs: artifact.mtimeMs,
-      primary: artifact.primary,
-      paths: [],
-      // 被占用而未能移动的文件（降级移动时记录）：恢复/清理都不受影响，只是本次没搬走
-      locked: [],
-    }
-
-    const moved = []
-    // 伴随文件若位于工件目录内部（如 Cline 的 <dir>/<id>.json），会随目录一起被移动；
-    // 不剔除的话，目录移走后再按原路径移动伴随文件必然 ENOENT，导致整次清理回滚失败。
-    const pathsToMove = []
-    for (const p of artifact.paths) {
-      const covered = pathsToMove.some((kept) => {
-        const keptAbs = api.join(kept)
-        const pAbs = api.join(p)
-        return pAbs.toLowerCase().startsWith(keptAbs.toLowerCase().endsWith(api.sep) ? keptAbs.toLowerCase() : keptAbs.toLowerCase() + api.sep)
-      })
-      if (!covered) pathsToMove.push(p)
-    }
-    try {
-      for (const sourcePath of pathsToMove) {
-        if (mode === 'permanent') {
-          await fsp.rm(sourcePath, { recursive: true, force: false })
-          item.paths.push({ from: sourcePath, deleted: true })
-          continue
-        }
-        if (mode === 'trash') {
-          await moveToTrash(sourcePath)
-          item.paths.push({ from: sourcePath, trashed: true })
-          continue
-        }
-        const rel = safeRelative(artifact.root, sourcePath, platform)
-        const dest = await uniquePath(api.join(batchDir, 'data', sanitizeSegment(artifact.source || 'unknown'), rel))
-        // 整目录被占用时降级为逐文件移动：能移走的进隔离区，被锁定的记在 item.locked
-        const res = await movePathResilient(sourcePath, dest, { api })
-        for (const m of res.moved) {
-          moved.push(m)
-          item.paths.push({ from: m.from, to: m.to })
-        }
-        for (const l of res.locked) {
-          lockedCount++
-          item.locked.push({ path: l.path, code: l.code })
-        }
+  // 全批次回滚清单：跨工件的搬移也算进来。任一工件失败时把已搬的全部搬回，
+  // 否则前面的会话被静默隔离而用户只看到一个错误（P1）。
+  const batchMoved = []
+  try {
+    let done = 0
+    for (const artifact of artifacts) {
+      onProgress?.(done, artifacts.length)
+      if (artifact.kind === 'db' && !artifact.dbFileCleanable) {
+        throw new Error(`共享数据库不支持自动清理（只报告）: ${artifact.primary}`)
       }
-    } catch (err) {
-      if (mode === 'quarantine') await rollbackMoves(moved)
-      // 单个条目完全被占用：跳过它、继续清理其余条目（整批失败太粗暴）。
-      // 记入 skippedBusy，由调用方在结果里如实告知用户。
-      if (err.code === 'ASC_BUSY') {
-        skippedBusy.push({ id: item.id, source: item.source, primary: item.primary, reason: err.message })
-        continue
+      await validateArtifact(artifact, { platform })
+      const item = {
+        id: artifact.id || stableId(artifact.source || '', String(artifact.primary)),
+        source: artifact.source,
+        sourceLabel: artifact.sourceLabel || artifact.source,
+        kind: artifact.kind,
+        sizeBytes: artifact.sizeBytes,
+        mtimeMs: artifact.mtimeMs,
+        primary: artifact.primary,
+        root: artifact.root,
+        paths: [],
       }
-      throw err
-    }
 
-    manifest.items.push(item)
-    await writeJsonAtomic(manifestPath, manifest)
+      const moved = []
+      try {
+        for (const sourcePath of artifact.paths) {
+          if (mode === 'permanent') {
+            await fsp.rm(sourcePath, { recursive: true, force: false })
+            item.paths.push({ from: sourcePath, deleted: true })
+            continue
+          }
+          if (mode === 'trash') {
+            await moveToTrash(sourcePath, platform)
+            item.paths.push({ from: sourcePath, trashed: true })
+            continue
+          }
+          const rel = safeRelative(artifact.root, sourcePath, platform)
+          const dest = await uniquePath(api.join(batchDir, 'data', sanitizeSegment(artifact.source || 'unknown'), rel))
+          await movePath(sourcePath, dest)
+          moved.push({ from: sourcePath, to: dest })
+          batchMoved.push({ from: sourcePath, to: dest })
+          item.paths.push({ from: sourcePath, to: dest })
+        }
+      } catch (err) {
+        if (mode === 'quarantine') {
+          await rollbackMoves(moved)
+          // 记下这个工件已经搬走的路径：外层回滚后据此判断是否还有搬不回去的副本。
+          if (item.paths.length > 0) manifest.items.push(item)
+        } else if (item.paths.length > 0) {
+          // trash/permanent 没有回滚：至少把已执行的路径记录写进 manifest，
+          // 否则中途失败会让已删除/已进废纸篓的文件完全无迹可查。
+          manifest.items.push(item)
+          await writeJsonAtomic(manifestPath, manifest).catch(() => {})
+        }
+        throw err
+      }
+
+      done++
+      manifest.items.push(item)
+      await writeJsonAtomic(manifestPath, manifest)
+    }
+  } catch (err) {
+    if (mode === 'quarantine') {
+      await rollbackMoves(batchMoved)
+      // 回滚是尽力而为：逐项核对隔离副本是否还在。批次目录清空了才移除——
+      // 搬不回去的副本是这些会话仅存的一份，必须连同清单一起留在隔离区，
+      // 绝不能为了让界面干净就连目录一起删掉。
+      const leftover = []
+      for (const item of manifest.items) {
+        const kept = []
+        for (const mapping of item.paths) {
+          if (!mapping.to || await lstatOrNull(mapping.to)) kept.push(mapping)
+        }
+        item.paths = kept
+        if (kept.some((mapping) => mapping.to)) leftover.push(item)
+      }
+      manifest.items = leftover
+      if (leftover.length === 0) {
+        await fsp.rm(batchDir, { recursive: true, force: true }).catch(() => {})
+      } else {
+        await writeJsonAtomic(manifestPath, manifest).catch(() => {})
+        const failure = err instanceof Error ? err : new Error(String(err))
+        const names = leftover.map((item) => path.basename(item.primary)).slice(0, 3).join('、')
+        failure.message += `\n⚠ ${leftover.length} 项文件会话已搬入隔离区但未能搬回原位（${names}）：批次 ${batchId} 保留在隔离区，可在「隔离区」窗口恢复`
+        throw failure
+      }
+    }
+    throw err
   }
 
   await writeJsonAtomic(manifestPath, manifest)
-  // 全部条目都被占用跳过：不留空批次目录（否则隔离库会出现 0 项批次）
-  if (manifest.items.length === 0) {
-    try { await fsp.rm(batchDir, { recursive: true, force: true }) } catch { /* 清理失败不影响结果 */ }
-  }
-  return { mode, batchId, dir: batchDir, manifestPath, manifest, lockedCount, skippedBusy }
+  return { mode, batchId, dir: batchDir, manifestPath, manifest }
 }
 
-export async function listBatches({ home, platform = process.platform, rootDir = null } = {}) {
+export async function listBatches({ home, platform = process.platform } = {}) {
   const api = apiFor(platform)
-  const root = api.join(rootDir ? api.resolve(String(rootDir)) : quarantineRoot(home, platform), 'quarantine')
+  const prefs = await loadPrefs(home)
+  const root = prefs.quarantineDir
+    ? path.resolve(prefs.quarantineDir)
+    : api.join(quarantineRoot(home, platform), 'quarantine')
   let entries = []
   try {
     entries = await fsp.readdir(root, { withFileTypes: true })
@@ -316,8 +319,8 @@ export async function listBatches({ home, platform = process.platform, rootDir =
     const manifestPath = api.join(root, entry.name, 'manifest.json')
     try {
       const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'))
-      if (manifest && Array.isArray(manifest.items)) {
-        batches.push({ ...manifest, manifestPath })
+      if (manifest && typeof manifest === 'object' && Array.isArray(manifest.items)) {
+        batches.push({ ...normalizeManifest(manifest, entry.name), manifestPath })
       }
     } catch {
       // Ignore incomplete batches; they are not restorable.
@@ -326,32 +329,99 @@ export async function listBatches({ home, platform = process.platform, rootDir =
   return batches.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
 }
 
-async function restoreItem(batch, item, platform) {
+/** 清单形状归一：GUI 按固定形状解码整份批次列表，一份手改过/早期版本写出的清单
+ *  缺了字段，整个隔离区窗口都会解码失败——其余完好的批次也恢复不了。
+ *  归一后缺的字段取安全默认值，坏条目（没有原路径的）直接丢弃。 */
+function normalizeManifest(manifest, dirName) {
+  const items = manifest.items
+    .filter((item) => item && typeof item === 'object' && typeof item.primary === 'string')
+    .map((item) => ({
+      ...item,
+      id: typeof item.id === 'string' && item.id ? item.id : stableId(item.source || '', item.primary),
+      source: typeof item.source === 'string' ? item.source : '',
+      kind: typeof item.kind === 'string' ? item.kind : 'session',
+      sizeBytes: Number.isFinite(Number(item.sizeBytes)) ? Number(item.sizeBytes) : 0,
+      paths: Array.isArray(item.paths) ? item.paths : [],
+    }))
+  return {
+    ...manifest,
+    batchId: typeof manifest.batchId === 'string' && manifest.batchId ? manifest.batchId : dirName,
+    createdAt: typeof manifest.createdAt === 'string' && manifest.createdAt ? manifest.createdAt : new Date(0).toISOString(),
+    mode: typeof manifest.mode === 'string' && manifest.mode ? manifest.mode : 'quarantine',
+    items,
+  }
+}
+
+async function restoreSourceRoots(home, platform) {
+  const roots = new Set([path.resolve(String(home))])
+  for (const source of createSources({ home, platform, env: process.env })) {
+    for (const root of source.roots) roots.add(path.resolve(root))
+  }
+  for (const aux of createAuxArtifacts({ home, platform, env: process.env })) {
+    roots.add(path.resolve(aux.path))
+  }
+  return [...roots]
+}
+
+async function validateRestoreMapping(item, mapping, context) {
+  const candidates = typeof item.root === 'string' && item.root
+    ? [item.root]
+    : context.sourceRoots
+  let lastError = null
+  for (const root of candidates) {
+    try {
+      await assertRealContained(root, mapping.from, context.platform, '原路径')
+      lastError = null
+      break
+    } catch (err) {
+      lastError = err
+    }
+  }
+  if (lastError) throw lastError
+  await assertRealContained(context.quarantineRoot, mapping.to, context.platform, '隔离副本')
+}
+
+/** 恢复一个隔离条目。单项失败（原路径已被占用、隔离副本被外部删掉）不抛出，
+ *  而是作为失败结果返回：一个坏条目不该让同批次其余会话、以及这次清理的库内
+ *  部分都恢复不了——此前循环在第一个失败处中断，后面的条目根本没被处理。 */
+async function restoreItem(batch, item, platform, context) {
   if (item.restoredAt) return { skipped: true, item }
   if (!item.paths.some((mapping) => mapping.to)) {
-    throw new Error(`批次 ${batch.batchId} 是 ${batch.mode} 模式，没有可恢复的隔离副本`)
+    return { failed: true, item, error: `批次 ${batch.batchId} 是 ${batch.mode} 模式，没有可恢复的隔离副本` }
   }
   const restored = []
   try {
+    // 先校验整条目的全部 from/to，避免搬到一半才发现后续路径非法。
+    for (const mapping of item.paths) {
+      if (!mapping.to) continue
+      await validateRestoreMapping(item, mapping, context)
+    }
+    // 占用 / 缺失检查同样在搬之前做完整条目：多文件会话（Codex 分页链等）若搬到
+    // 一半才发现后面的原路径已被占用，前面搬回去的又得再搬回来——结果一样，但
+    // 白白多搬两遍，中途失败还会让两边都出现半截副本。
     for (const mapping of item.paths) {
       if (!mapping.to) continue
       const exists = await lstatOrNull(mapping.from)
       if (exists) throw new Error(`原路径已存在，拒绝覆盖: ${mapping.from}`)
       const quarantined = await lstatOrNull(mapping.to)
       if (!quarantined) throw new Error(`隔离区文件缺失: ${mapping.to}`)
+      if (quarantined.isSymbolicLink()) throw new Error(`隔离副本是符号链接，拒绝恢复: ${mapping.to}`)
+    }
+    for (const mapping of item.paths) {
+      if (!mapping.to) continue
       await fsp.mkdir(path.dirname(mapping.from), { recursive: true })
-      await movePath(mapping.to, mapping.from)
+      await movePathNoReplace(mapping.to, mapping.from)
       restored.push({ from: mapping.to, to: mapping.from })
     }
   } catch (err) {
     for (const step of restored.reverse()) {
       try {
-        await movePath(step.to, step.from)
+        await movePathNoReplace(step.to, step.from)
       } catch {
         // Leave the manifest intact for manual recovery.
       }
     }
-    throw err
+    return { failed: true, item, error: err && err.message ? err.message : String(err) }
   }
   item.restoredAt = new Date().toISOString()
   return { restored: true, item }
@@ -361,21 +431,45 @@ export async function restoreArtifacts({
   home,
   platform = process.platform,
   itemId = null,
+  itemIds = null,
   batchId = null,
   last = false,
   all = false,
-  rootDir = null,
+  onProgress = null,
 } = {}) {
-  const batches = await listBatches({ home, platform, rootDir })
+  const batches = await listBatches({ home, platform })
   if (batches.length === 0) throw new Error('没有可恢复的隔离批次')
+  const prefs = await loadPrefs(home)
+  const restoreContext = {
+    platform,
+    quarantineRoot: quarantineDirPath(home, prefs),
+    sourceRoots: await restoreSourceRoots(home, platform),
+  }
 
   let targets = []
-  if (itemId) {
+  if (itemIds && itemIds.length > 0) {
+    // Multi-item restore (quarantine window's 恢复选中项), optionally scoped
+    // to one batch by the GUI.
+    const wanted = new Set(itemIds.map(String))
+    for (const batch of batches) {
+      if (batchId && batch.batchId !== batchId) continue
+      for (const item of batch.items) {
+        if (wanted.has(item.id)) targets.push({ batch, item })
+      }
+    }
+    if (targets.length === 0) throw new Error(`找不到隔离项: ${[...wanted].join(', ')}`)
+  } else if (itemId) {
     for (const batch of batches) {
       const item = batch.items.find((x) => x.id === itemId)
       if (item) targets.push({ batch, item })
     }
     if (targets.length === 0) throw new Error(`找不到隔离项: ${itemId}`)
+    // 已恢复（restoredAt）的条目不再是可恢复目标：同 id 命中多条时先剔除，
+    // 只剩一条 live 副本就直接恢复，不强迫用户改用 --batch。
+    if (targets.length > 1) {
+      const live = targets.filter((t) => !t.item.restoredAt)
+      if (live.length === 1) targets = live
+    }
     if (targets.length > 1) throw new Error(`隔离项 id 不唯一，请改用 --batch: ${itemId}`)
   } else if (batchId) {
     const batch = batches.find((x) => x.batchId === batchId)
@@ -389,12 +483,28 @@ export async function restoreArtifacts({
   }
 
   const results = []
+  let done = 0
   for (const { batch, item } of targets) {
-    const result = await restoreItem(batch, item, platform)
-    results.push(result)
+    onProgress?.(done, targets.length)
+    const result = await restoreItem(batch, item, platform, restoreContext)
+    done++
+    // 带上所属批次 id：调用方按批次汇总日志，而不是依赖调用参数（按条/多批恢复
+    // 时调用参数里没有批次）。
+    results.push({ ...result, batchId: batch.batchId })
     await writeJsonAtomic(batch.manifestPath, batch)
   }
+  // 失败项（failed: true + error）原样交给调用方：commandRestore 负责在"一项都
+  // 没恢复成"时整体报错，部分成功时把失败原因逐条说明。
   return results
+}
+
+/** 条目在隔离区里是否还留着副本：已恢复的条目早已搬回原位，副本被外部删掉的
+ *  "幽灵条目"也没有。释放字节数只统计它们——否则对不存在的副本也报"已释放"。 */
+async function hasQuarantinedCopy(item) {
+  for (const mapping of item.paths || []) {
+    if (mapping.to && await lstatOrNull(mapping.to)) return true
+  }
+  return false
 }
 
 /**
@@ -407,12 +517,71 @@ export async function purgeQuarantine({
   olderThanDays = 30,
   all = false,
   batchId = null,
+  itemIds = null,
   dryRun = true,
-  rootDir = null,
 } = {}) {
   const api = apiFor(platform)
-  const batches = await listBatches({ home, platform, rootDir })
-  const root = api.join(rootDir ? api.resolve(String(rootDir)) : quarantineRoot(home, platform), 'quarantine')
+  const batches = await listBatches({ home, platform })
+  const prefs = await loadPrefs(home)
+  const root = prefs.quarantineDir
+    ? path.resolve(prefs.quarantineDir)
+    : api.join(quarantineRoot(home, platform), 'quarantine')
+
+  // Item-level purge (隔离区窗口's 删除选中项): delete the quarantined copies,
+  // drop the manifest entries, and remove a batch dir once it empties out.
+  if (itemIds && itemIds.length > 0) {
+    const wanted = new Set(itemIds.map(String))
+    let bytes = 0
+    let removedItems = 0
+    const touched = []
+    for (const batch of batches) {
+      if (batchId && batch.batchId !== batchId) continue
+      const doomed = batch.items.filter((item) => wanted.has(item.id))
+      if (doomed.length === 0) continue
+      // 先按删除前的实际副本统计释放字节；旧实现先删文件再统计，bytes 恒为 0。
+      for (const item of doomed) {
+        if (!item.restoredAt && await hasQuarantinedCopy(item)) bytes += item.sizeBytes || 0
+      }
+      if (!dryRun) {
+        // 路径校验必须全部通过后才开始删除，避免删掉前一个副本后才发现后一个越界。
+        for (const item of doomed) {
+          for (const mapping of item.paths) {
+            if (!mapping.to) continue
+            await assertRealContained(root, mapping.to, platform, '隔离副本')
+          }
+        }
+        for (const item of doomed) {
+          for (const mapping of item.paths) {
+            if (!mapping.to) continue
+            // 删除失败必须中止：否则 manifest 条目被移除、隔离副本却留在磁盘上
+            // 成为孤儿，用户还会被告知"已删除"。
+            // force 只吞 ENOENT：副本已不在（已恢复条目早已搬回原位，或被人在
+            // 访达里手动删掉）是预期状态，条目必须能从清单里移除——否则这种
+            // "幽灵条目"永远删不掉。其他错误照常抛出。
+            try {
+              await fsp.rm(mapping.to, { recursive: true, force: true })
+            } catch (err) {
+              throw new Error(`隔离副本删除失败（已中止，条目保留）: ${mapping.to} — ${err.message}`)
+            }
+          }
+        }
+        batch.items = batch.items.filter((item) => !wanted.has(item.id))
+        const dir = api.dirname(batch.manifestPath)
+        await assertRealContained(root, dir, platform, '批次目录')
+        if (batch.items.length === 0) {
+          await fsp.rm(dir, { recursive: true, force: false })
+        } else {
+          await writeJsonAtomic(batch.manifestPath, batch)
+        }
+      }
+      removedItems += doomed.length
+      if (!touched.includes(batch.batchId)) touched.push(batch.batchId)
+    }
+    // 预览（dryRun）也如实报告条目数与字节，与批次级预览口径一致；
+    // removed 恒为 0 表示"尚未真正删除"。
+    return { batches: touched, bytes, removed: 0, removedItems, dryRun }
+  }
+
   const now = Date.now()
   const selected = batches.filter((batch) => {
     if (batchId) return batch.batchId === batchId
@@ -423,16 +592,26 @@ export async function purgeQuarantine({
   })
 
   if (selected.length === 0) {
-    return { batches: [], bytes: 0, removed: 0 }
+    return { batches: [], bytes: 0, removed: 0, removedItems: 0 }
   }
 
+  // 已恢复（restoredAt）的条目文件已不在隔离区：不计入删除条数与释放字节，
+  // 否则「删除选中批次」的报告会虚增。
+  const liveItems = async (batch) => {
+    const out = []
+    for (const item of batch.items) {
+      if (!item.restoredAt && await hasQuarantinedCopy(item)) out.push(item)
+    }
+    return out
+  }
+  const liveCounts = new Map()
   let bytes = 0
   for (const batch of selected) {
-    bytes += batch.items.reduce((n, item) => n + (item.sizeBytes || 0), 0)
+    const live = await liveItems(batch)
+    liveCounts.set(batch.batchId, live.length)
+    bytes += live.reduce((n, item) => n + (item.sizeBytes || 0), 0)
     const dir = api.dirname(batch.manifestPath)
-    if (!isInside(root, dir, platform)) {
-      throw new Error(`拒绝删除隔离区之外的批次: ${dir}`)
-    }
+    await assertRealContained(root, dir, platform, '批次目录')
   }
 
   if (!dryRun) {
@@ -441,87 +620,13 @@ export async function purgeQuarantine({
       await fsp.rm(dir, { recursive: true, force: false })
     }
   }
-  return { batches: selected, bytes, removed: dryRun ? 0 : selected.length }
-}
-
-/**
- * 隔离库条目级操作：列出全部批次+条目 JSON、条目级恢复、条目级永久删除。
- * 这些函数供 GUI「隔离库」独立窗口调用。
- */
-
-/** 隔离库 JSON 列表：全部批次 + 每批次条目明细 */
-export async function quarantineVault({ home, platform = process.platform, rootDir = null } = {}) {
-  const batches = await listBatches({ home, platform, rootDir })
   return {
-    generatedAt: new Date().toISOString(),
-    batches: batches.map((b) => ({
-      batchId: b.batchId,
-      createdAt: b.createdAt,
-      mode: b.mode,
-      manifestPath: b.manifestPath,
-      items: (b.items || []).map((item) => ({
-        id: item.id,
-        source: item.source,
-        kind: item.kind,
-        title: item.title || '',
-        sizeBytes: item.sizeBytes || 0,
-        mtimeMs: item.mtimeMs || 0,
-        restoredAt: item.restoredAt || null,
-        paths: (item.paths || []).map((p) => ({ from: p.from, to: p.to || null, trashed: !!p.trashed })),
-      })),
-    })),
+    dryRun,
+    batches: selected,
+    bytes,
+    removed: dryRun ? 0 : selected.length,
+    // 批次级清理也报告条目数（隔离区窗口「删除选中批次」的消息与日志用）；
+    // 只统计 live（未恢复、副本还在）条目，与实际释放的字节口径一致。
+    removedItems: selected.reduce((n, batch) => n + (liveCounts.get(batch.batchId) ?? 0), 0),
   }
-}
-
-/** 条目级恢复：从指定批次恢复指定条目到原路径 */
-export async function restoreQuarantineItems({ home, platform = process.platform, batchId, itemIds = [], rootDir = null } = {}) {
-  const batches = await listBatches({ home, platform, rootDir })
-  const batch = batches.find((b) => b.batchId === batchId)
-  if (!batch) throw new Error(`找不到批次: ${batchId}`)
-  const results = []
-  for (const itemId of itemIds) {
-    const item = batch.items.find((x) => x.id === itemId)
-    if (!item) { results.push({ id: itemId, error: '条目不存在' }); continue }
-    try {
-      const result = await restoreItem(batch, item, platform)
-      results.push({ id: itemId, ...result })
-    } catch (err) {
-      // error 分支也带 item：GUI/活动日志需要展示条目信息（如「原路径已存在」的跳过原因）
-      results.push({ id: itemId, item, error: err.message })
-    }
-    await writeJsonAtomic(batch.manifestPath, batch)
-  }
-  return results
-}
-
-/** 条目级永久删除：从指定批次永久删除指定条目（含隔离区文件） */
-export async function purgeQuarantineItems({ home, platform = process.platform, batchId, itemIds = [], rootDir = null } = {}) {
-  const api = apiFor(platform)
-  const batches = await listBatches({ home, platform, rootDir })
-  const batch = batches.find((b) => b.batchId === batchId)
-  if (!batch) throw new Error(`找不到批次: ${batchId}`)
-  const root = api.join(rootDir ? api.resolve(String(rootDir)) : quarantineRoot(home, platform), 'quarantine')
-  const purgedIds = new Set(itemIds.map(String))
-  const results = []
-  for (const item of batch.items) {
-    if (!purgedIds.has(String(item.id))) continue
-    for (const mapping of item.paths || []) {
-      if (mapping.to) {
-        const dir = api.dirname(mapping.to)
-        if (!isInside(root, dir, platform)) throw new Error(`拒绝删除隔离区之外的文件: ${mapping.to}`)
-        await fsp.rm(mapping.to, { recursive: true, force: true })
-      }
-    }
-    results.push({ id: item.id, purged: true, item })
-    item.purgedAt = new Date().toISOString()
-  }
-  // 从 manifest 中移除已删除的条目
-  batch.items = batch.items.filter((item) => !purgedIds.has(String(item.id)))
-  await writeJsonAtomic(batch.manifestPath, batch)
-  // 批次空了就删整个批次目录
-  if (batch.items.length === 0) {
-    const dir = api.dirname(batch.manifestPath)
-    if (isInside(root, dir, platform)) await fsp.rm(dir, { recursive: true, force: false })
-  }
-  return results
 }

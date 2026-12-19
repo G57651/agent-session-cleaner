@@ -3,32 +3,26 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "GUI cleanup tool for local AI agent session data (Windows). Path registry adapted from dsh-chat-import.",
+  "description": "Native Mac GUI cleanup tool for local AI agent session data (AppKit front end + internal Node engine).",
   "engines": {
     "node": ">=22.13"
   },
   "scripts": {
-    "test": "node --test",
-    "build:gui": "node ./scripts/make-gui.mjs",
-    "build:exe": "node ./scripts/build-exe.mjs",
-    "icon": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/make-icon.ps1"
+    "build:app": "node ./scripts/make-app.mjs",
+    "test:api": "node ./scripts/api-check.mjs",
+    "test:probe": "node ./scripts/probe-edge.mjs",
+    "test:e2e": "node ./scripts/e2e-check.mjs",
+    "test:contract": "node ./scripts/contract-check.mjs",
+    "test:vm": "node ./scripts/vm-check.mjs",
+    "test:storage": "node ./scripts/probe-storage.mjs",
+    "test:inventory": "node ./scripts/probe-inventory.mjs",
+    "test": "node ./scripts/api-check.mjs && node ./scripts/probe-edge.mjs && node ./scripts/probe-storage.mjs && node ./scripts/probe-inventory.mjs && node ./scripts/e2e-check.mjs && node ./scripts/contract-check.mjs && node ./scripts/vm-check.mjs"
   },
   "license": "MIT",
   "devDependencies": {
     "esbuild": "^0.28.2"
   },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/G57651/agent-session-cleaner.git"
-  },
-  "keywords": [
-    "ai-agents",
-    "claude-code",
-    "codex",
-    "cleanup",
-    "windows",
-    "wpf",
-    "sessions",
-    "privacy"
-  ]
+  "dependencies": {
+    "fzstd": "^0.1.1"
+  }
 }

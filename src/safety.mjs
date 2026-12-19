@@ -22,6 +22,10 @@ export async function validateArtifact(artifact, { platform = process.platform }
   const root = api.resolve(String(artifact.root))
   const rootStat = await lstatOrNull(root)
   if (!rootStat) throw new Error(`安全根不存在: ${root}`)
+  // A symlink at the source root would silently redefine the safety boundary to
+  // whatever it points at (including '/'). Source roots are configuration values;
+  // require them to be the real directory the user selected.
+  if (rootStat.isSymbolicLink()) throw new Error(`安全根不能是符号链接: ${root}`)
   const rootReal = await realpathOrNull(root)
   if (!rootReal) throw new Error(`无法解析安全根: ${root}`)
 
@@ -43,23 +47,6 @@ export async function validateArtifact(artifact, { platform = process.platform }
       throw new Error(`拒绝操作经符号链接逃逸的路径: ${target} -> ${real}`)
     }
   }
-  return true
-}
-
-export async function validateArtifacts(artifacts, opts = {}) {
-  for (const artifact of artifacts) {
-    await validateArtifact(artifact, opts)
-  }
-  return true
-}
-
-export function assertSafeMoveTarget(from, to, { platform = process.platform } = {}) {
-  const api = pathApi(platform)
-  const a = api.resolve(String(from))
-  const b = api.resolve(String(to))
-  if (a === b) throw new Error('源路径与目标路径相同')
-  if (a === api.parse(a).root) throw new Error(`拒绝移动文件系统根: ${a}`)
-  if (!b || b.includes('\0')) throw new Error('非法的隔离目标路径')
   return true
 }
 
