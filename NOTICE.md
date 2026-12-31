@@ -3,7 +3,7 @@
 This project adapts the source-discovery knowledge of **dsh-chat-import**.
 
 - Upstream: https://github.com/Nwflower/dsh-chat-import
-- Version referenced: 0.26.10 (2026-12-09 release)
+- Version referenced: 0.27.3 (2026-12-27 release)
 - License: MIT
 - Copyright (c) 2026 Nwflower
 - Copyright (c) 2026 Scarlett
@@ -26,6 +26,8 @@ This project adapts the source-discovery knowledge of **dsh-chat-import**.
   copies, Grok Build's `summary.json` session marker, Trae's extra
   `workspaceStorage/state.vscdb` probe, per-source fallback project names, and
   Kimi's `kimi.json` / `workspaces.json` work-directory mapping.
+- DSH 0.4 workspace storage (`$DSH_HOME/storages/workspace.json`) alongside the
+  legacy `$DSH_HOME/profiles/<profile>/storages/workspace.json` (0.27.0).
 - Safety-relevant conventions: self-rejecting scanners by path layout, skipping
   subagent transcripts, and treating shared databases as read-only summaries.
 

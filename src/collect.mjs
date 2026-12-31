@@ -125,9 +125,10 @@ function createHeadTailSink(headBytes, tailBytes) {
     },
     // 解压输出不超过 head 窗口时 head 即全文；否则取 head 全窗 + 尾部环里
     // 最后 (total - headBytes) 字节（环内 [0, tailLen) 恒为输出的最后一段）。
-    // 解压体积超过 head + tail 时（环形缓冲已被尾部填满），要的字节比环里存的还多，
-    // 起点必须钳到 0——subarray 的负起点是从末尾倒数，会只取走环的后半截
-    // （320KB～393KB 区间的归档此前因此丢掉中间一段记录）。
+    // 解压体积在 320KB～head+tail 之间时环形缓冲尚未填满，tailLen < total - headBytes：
+    // 起点必须钳到 0，否则 subarray 的负起点会从末尾倒数、丢掉尾部标题；
+    // 同时尾部环按解压流顺序写满时 [0, tailLen) 已是最后 tailLen 字节，
+    // 只需从 tailLen 起回溯 (total - headBytes) 字节即可覆盖中间断点。
     slices() {
       if (total <= headBytes) return [head.subarray(0, total)]
       const start = Math.max(0, tailLen - (total - headBytes))

@@ -432,6 +432,24 @@ try {
     await fsp.mkdir(path.join(home, '.dsh', 'profiles', 'broken', 'storages'), { recursive: true })
     await fsp.writeFile(path.join(home, '.dsh', 'profiles', 'broken', 'storages', 'workspace.json'), '{oops')
     check('readWorkspacePaths', (await registry.readWorkspacePaths(home, {}, 'darwin')).join() === '/tmp/ws-a')
+    await fsp.mkdir(path.join(home, '.dsh', 'storages'), { recursive: true })
+    await fsp.writeFile(path.join(home, '.dsh', 'storages', 'workspace.json'),
+      JSON.stringify({ tables: { workspaces: { w1: { path: '/tmp/ws-v4' } } } }))
+    check('readWorkspacePaths：DSH 0.4 的 $DSH_HOME/storages/workspace.json（上游 0.27.0）',
+      (await registry.readWorkspacePaths(home, {}, 'darwin')).sort().join() === '/tmp/ws-a,/tmp/ws-v4')
+    {
+      const hV4 = await mk('dsh-v4')
+      await fsp.mkdir(path.join(hV4, '.dsh', 'storages'), { recursive: true })
+      await fsp.writeFile(path.join(hV4, '.dsh', 'storages', 'workspace.json'),
+        JSON.stringify({ tables: { workspaces: { w1: { path: '/tmp/v4-proj' } } } }))
+      await fsp.mkdir(path.join(hV4, '.claude', 'projects', '-tmp-v4-proj'), { recursive: true })
+      const v4Session = path.join(hV4, '.claude', 'projects', '-tmp-v4-proj', 's1.jsonl')
+      await fsp.writeFile(v4Session, JSON.stringify({ type: 'user', sessionId: 's1', message: { role: 'user', content: 'dsh v4' } }) + '\n')
+      const v4Scan = await scan.scan({ home: hV4, platform: 'darwin', env: {}, all: true, force: true })
+      const v4Inv = await inventory.buildInventory(v4Scan)
+      check('buildInventory：DSH 0.4 workspace.json 参与 Claude slug 真实路径还原',
+        v4Inv.sources.flatMap((s) => s.projects.flatMap((p) => p.artifacts)).find((a) => a.primary === v4Session)?.cwd === '/tmp/v4-proj')
+    }
     check('readWorkspacePaths 无 profiles → 空', (await registry.readWorkspacePaths(await mk('nop'), {}, 'darwin')).length === 0)
     const sources = registry.createSources({ home, platform: 'darwin', env: {} })
     check('createSources：每个来源都有 id/label/roots/collect', sources.length >= 30
@@ -953,6 +971,14 @@ try {
         const out = inventory.previewMessagesFromRecords(many, 'unknown-source', 5, 50)
         return out.length === 5 && out.every((m) => m.text.length === 50 && m.text.endsWith('…'))
       })())
+    {
+      const twenty = Array.from({ length: 20 }, (_, i) => ({ role: 'user', content: `MSG-${i + 1}` }))
+      const pv20 = inventory.previewMessagesFromRecords(twenty, 'unknown-source', 8)
+      check('previewMessagesFromRecords：超过上限时首尾各取一半（不只取头部）',
+        pv20.length === 8 && pv20[0].text === 'MSG-1' && pv20[3].text === 'MSG-4'
+          && pv20[4].text === 'MSG-17' && pv20[7].text === 'MSG-20',
+        JSON.stringify(pv20.map((m) => m.text)))
+    }
   }
 
   // ── dbstore：每种库结构家族 ────────────────────────────────────────────────
@@ -1246,6 +1272,28 @@ try {
     const cr = await dbstore.restoreClineIndexRows(cline, path.join(home, 'bak', 'cline.db'), ['c1'])
     check('restoreClineIndexRows', cr.restored === 1 && count(cline, 'SELECT COUNT(*) FROM sessions') === 2
       && (await dbstore.restoreClineIndexRows(cline, null, [])).restored === 0)
+    // 备份与主库列不一致（应用升级过表结构）：必须按共有列补回，不能因 SELECT * 失败。
+    const clineDriftBak = path.join(home, 'bak', 'cline-drift.db')
+    const clineDrift = path.join(home, 'cline-drift.db')
+    await newDb(clineDriftBak, 'CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT, extra TEXT)',
+      [['INSERT INTO sessions VALUES (?,?,?)', ['c1', 't1', 'x']]])
+    await newDb(clineDrift, 'CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT)',
+      [['INSERT INTO sessions VALUES (?,?)', ['c2', 't2']]])
+    const cdr = await dbstore.restoreClineIndexRows(clineDrift, clineDriftBak, ['c1'])
+    check('restoreClineIndexRows：备份与主库列不一致时按共有列补回',
+      cdr.restored === 1 && count(clineDrift, "SELECT COUNT(*) FROM sessions WHERE session_id = 'c1' AND title = 't1'") === 1,
+      JSON.stringify(cdr))
+    // 应用在清理之后重新写入了同 id 行：恢复不能覆盖应用的新数据。
+    const clineNewBak = path.join(home, 'bak', 'cline-new.db')
+    const clineNew = path.join(home, 'cline-new.db')
+    await newDb(clineNewBak, 'CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT)',
+      [['INSERT INTO sessions VALUES (?,?)', ['c1', '旧标题']]])
+    await newDb(clineNew, 'CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT)',
+      [['INSERT INTO sessions VALUES (?,?)', ['c1', '应用新标题']]])
+    const cnew = await dbstore.restoreClineIndexRows(clineNew, clineNewBak, ['c1'])
+    check('restoreClineIndexRows：不覆盖应用在清理后新写入的同 id 行',
+      cnew.restored === 0 && rowsOf(clineNew, "SELECT title FROM sessions WHERE session_id = 'c1'")[0]?.title === '应用新标题',
+      JSON.stringify(cnew))
     const idx = path.join(home, 'index.jsonl')
     await fsp.writeFile(idx, `${JSON.stringify({ id: 'a', thread_name: 'A' })}\nnot json\n${JSON.stringify({ id: 'b', thread_name: 'B' })}\n`)
     const pc = await dbstore.purgeCodexIndexEntries(idx, ['a'], { backupPath: path.join(home, 'bak', 'idx.jsonl') })
@@ -1319,6 +1367,20 @@ try {
       (await dbstore.restoreZcodeTaskRows(other, tasksBackup, ['t_A'])) === 0
       && rowsOf(other, 'SELECT group_id FROM task_group_members').map((x) => x.group_id).join() === 'g2'
       && count(other, 'SELECT COUNT(*) FROM tasks') === 1)
+    // 主库缺引用表（应用升级 / 重建过）：ATTACH 里的同名表不能让结构探测误判，
+    // tasks 行本体必须照常补回，不能整批回滚。
+    const tasksNoRef = path.join(home, 'tasks-no-ref.sqlite')
+    await newDb(tasksNoRef, 'CREATE TABLE tasks (task_id TEXT PRIMARY KEY, deleted INTEGER)',
+      [['INSERT INTO tasks VALUES (?,?)', ['t_B', 0]]])
+    let rtNoRef = -1
+    let rtNoRefErr = ''
+    try {
+      rtNoRef = await dbstore.restoreZcodeTaskRows(tasksNoRef, tasksBackup, ['t_A'])
+    } catch (e) { rtNoRefErr = e.message }
+    check('restoreZcodeTaskRows：主库缺引用表时只补回存在的表',
+      rtNoRef === 1 && count(tasksNoRef, 'SELECT COUNT(*) FROM tasks') === 2
+        && count(tasksNoRef, "SELECT COUNT(*) FROM tasks WHERE task_id = 't_A'") === 1,
+      JSON.stringify({ rtNoRef, rtNoRefErr }))
     check('restoreZcodeTaskRows 无备份 / 空 id → 0', (await dbstore.restoreZcodeTaskRows(tasksFile, null, ['t_A'])) === 0
       && (await dbstore.restoreZcodeTaskRows(tasksFile, tasksBackup, [])) === 0)
     // 草稿回收：空 draft-* 目录必须删掉；叫 draft-* 的普通文件必须保留。

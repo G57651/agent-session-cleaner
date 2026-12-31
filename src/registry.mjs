@@ -212,7 +212,8 @@ function hasName(names, ...candidates) {
   return candidates.some((name) => names.has(name))
 }
 
-/** DSH-known workspace paths: $DSH_HOME/profiles/<profile>/storages/workspace.json. */
+/** DSH-known workspace paths: DSH 0.4 的 $DSH_HOME/storages/workspace.json 与旧版
+ *  $DSH_HOME/profiles/<profile>/storages/workspace.json（上游 0.27.0 口径）。 */
 export async function readWorkspacePaths(home, env, platform = process.platform) {
   const P = makePathApi(platform)
   const base = absoluteEnv(env.DSH_HOME, P.join(home, '.dsh'), platform)
@@ -229,6 +230,9 @@ export async function readWorkspacePaths(home, env, platform = process.platform)
     }
     if (typeof node === 'object') Object.values(node).forEach((item) => collect(item, depth + 1))
   }
+  try {
+    collect(JSON.parse(await fsp.readFile(P.join(base, 'storages', 'workspace.json'), 'utf8')))
+  } catch { /* 0.4 存储域缺失/损坏：继续看旧版 profiles */ }
   try {
     const profilesDir = P.join(base, 'profiles')
     const profiles = await fsp.readdir(profilesDir, { withFileTypes: true })

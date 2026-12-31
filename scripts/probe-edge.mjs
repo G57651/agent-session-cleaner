@@ -13,7 +13,7 @@ import { promises as fsp } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { quarantineArtifacts, restoreArtifacts, listBatches } from '../src/quarantine.mjs'
 
@@ -162,6 +162,42 @@ const cleanIds = async (home, ids, name = 'sel.json') => {
     const afterDel = await ej(home, ['log', '--limit', '10', '--json'])
     check('L2 删除后仅剩中间一条', afterDel.entries.length === 1 && afterDel.entries[0].time.startsWith('2026-11-02'),
       JSON.stringify(afterDel.entries.map((e) => e.time)))
+
+    // 日志删除是读-改-写：删除期间另一个清理进程往同一个月度日志追加记录时，
+    // 追加的行不能被旧快照覆盖掉。
+    {
+      const raceFile = path.join(logDir, 'activity-2026-10.jsonl')
+      const targetLine = JSON.stringify({ time: '2026-10-01T00:00:00Z', action: 'clean' }) + '\n'
+      const appendLine = JSON.stringify({ time: '2026-10-02T00:00:00Z', action: 'purge' }) + '\n'
+      await fsp.writeFile(raceFile, targetLine)
+      const raceLog = await ej(home, ['log', '--limit', '10', '--json'])
+      const raceId = raceLog.entries.find((e) => e.time.startsWith('2026-10-01')).id
+      const hook = path.join(home, 'append-hook.mjs')
+      await fsp.writeFile(hook, [
+        "import { promises as fsp } from 'node:fs'",
+        `const target = ${JSON.stringify(raceFile)}`,
+        `const extra = ${JSON.stringify(appendLine)}`,
+        'const real = fsp.readFile.bind(fsp)',
+        'let done = false',
+        'fsp.readFile = async function (file, ...args) {',
+        '  const text = await real(file, ...args)',
+        '  if (!done && String(file) === target) {',
+        '    done = true',
+        '    await fsp.appendFile(target, extra)',
+        '  }',
+        '  return text',
+        '}',
+      ].join('\n') + '\n')
+      const env = { ...childEnv(home), NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` }
+      const { stdout } = await execFileAsync(process.execPath,
+        [engine, 'log-delete', '--ids', raceId, '--json', '--home', home],
+        { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env })
+      const delRace = JSON.parse(stdout)
+      const lines = (await fsp.readFile(raceFile, 'utf8')).split('\n').filter((l) => l.trim())
+      check('L3 日志删除期间并发追加的记录不丢失',
+        delRace.removed === 1 && lines.length === 1 && lines[0] === appendLine.trim(),
+        JSON.stringify({ removed: delRace.removed, lines }))
+    }
   } finally {
     await fsp.rm(home, { recursive: true, force: true }).catch(() => {})
   }
@@ -289,6 +325,8 @@ const cleanIds = async (home, ids, name = 'sel.json') => {
     await ej(home, ['clean', '--selection', path.join(home, 'sel.json'), '--json', '--apply', '--yes', '--all'])
     const noLog = await ej(home, ['restore', '--last', '--json'])
     check('E4 没有日志时「恢复最近清理」仍恢复文件与库内会话', noLog.restored === 1 && noLog.dbRestored === 1, JSON.stringify(noLog))
+    check('E4b 没有日志时「恢复最近清理」保留"恢复了全部缺失会话"的范围提示',
+      /所有缺失的会话/.test(noLog.note ?? ''), JSON.stringify(noLog))
     check('E5 两次恢复后主库不出现重复会话', await exists(db))
     const odb3 = new DatabaseSync(db)
     const n = odb3.prepare('SELECT COUNT(*) AS n FROM session WHERE id = ?').get('lg-a').n
@@ -1029,6 +1067,9 @@ const cleanIds = async (home, ids, name = 'sel.json') => {
     check('R1 预览消息被截断时 truncated 为真',
       preview.messages.length === 8 && preview.recordCount > 8 && preview.truncated === true,
       JSON.stringify({ n: preview.messages.length, records: preview.recordCount, truncated: preview.truncated }))
+    check('R1b 预览取首尾消息（不只取头部）',
+      preview.messages[0]?.text === 'r0' && preview.messages[preview.messages.length - 1]?.text === 'r12',
+      JSON.stringify(preview.messages.map((m) => m.text)))
     const short = path.join(home, '.claude', 'projects', 'r', 'short.jsonl')
     // 1 条消息 + 4 条非消息记录（摘要 / 文件历史快照）：记录数远多于消息数，
     // 但消息并没有被截断。

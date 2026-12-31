@@ -40,8 +40,8 @@ function tableNames(db) {
   return new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)))
 }
 
-function columnsOf(db, table) {
-  return new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map((r) => String(r.name)))
+function columnsOf(db, table, schema = 'main') {
+  return new Set(db.prepare(`PRAGMA ${schema}.table_info(${quoteIdent(table)})`).all().map((r) => String(r.name)))
 }
 
 function quoteIdent(name) {
@@ -895,13 +895,27 @@ export async function restoreClineIndexRows(dbFile, backupFile, sessionIds) {
   const db = openDatabase(dbFile, { readOnly: false })
   try {
     db.exec('PRAGMA busy_timeout = 10000')
-    if (!columnsOf(db, 'sessions').has('session_id')) return { restored: 0 }
+    const liveCols = columnsOf(db, 'sessions')
+    if (!liveCols.has('session_id')) return { restored: 0 }
     db.exec(`ATTACH DATABASE ${quoteSqlString(backupFile)} AS ascindex`)
     db.exec('BEGIN IMMEDIATE')
     try {
+      const backupCols = columnsOf(db, 'sessions', 'ascindex')
+      if (!backupCols.has('session_id')) {
+        db.exec('ROLLBACK')
+        return { restored: 0 }
+      }
+      const cols = [...liveCols].filter((c) => backupCols.has(c))
+      if (cols.length === 0) {
+        db.exec('ROLLBACK')
+        return { restored: 0 }
+      }
       const placeholders = ids.map(() => '?').join(',')
+      const list = cols.map(quoteIdent).join(', ')
       const result = db.prepare(
-        'INSERT OR REPLACE INTO main.sessions SELECT * FROM ascindex.sessions WHERE session_id IN (' + placeholders + ')',
+        `INSERT OR IGNORE INTO main.sessions (${list}) `
+        + `SELECT ${list} FROM ascindex.sessions WHERE session_id IN (${placeholders}) `
+        + 'AND session_id NOT IN (SELECT session_id FROM main.sessions)',
       ).run(...ids)
       db.exec('COMMIT')
       return { restored: Number(result.changes || 0) }
@@ -1018,7 +1032,7 @@ export async function restoreZcodeTaskRows(dbFile, backupFile, ids) {
       let restored = 0
       for (const table of tables) {
         const quoted = quoteIdent(table)
-        const backupCols = new Set(db.prepare(`PRAGMA asctasks.table_info("${String(table).replaceAll('"', '""')}")`).all().map((r) => String(r.name)))
+        const backupCols = columnsOf(db, table, 'asctasks')
         const liveCols = columnsOf(db, table)
         if (!backupCols.has('task_id') || !liveCols.has('task_id')) continue
         // 逐表只取两边共有的列：应用在备份之后升级过表结构时 SELECT * 会失败。
@@ -1034,8 +1048,8 @@ export async function restoreZcodeTaskRows(dbFile, backupFile, ids) {
         for (const id of ids) {
           if (hasLive.get(id)) continue
           for (const row of backupRows.all(id)) {
-            insert.run(...cols.map((c) => row[c]))
-            restored++
+            const info = insert.run(...cols.map((c) => row[c]))
+            if (Number(info.changes || 0) > 0) restored++
           }
         }
       }

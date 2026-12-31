@@ -967,7 +967,10 @@ async function commandRestore(flags) {
         // 进程的真实 home，测试/重定向环境下就会去动真实用户的备份与主库。
         const r = await commandRestoreDb({ home })
         dbRestored = r.restored || 0
+        // 无日志回退到"补回全部缺失会话"时，范围提示必须保留；
+        // 主库与备份一致时 message 还带有额外说明，优先用它。
         if (dbRestored === 0 && r.message) notes.push(r.message)
+        else if (r.note) notes.push(r.note)
       } catch (err) {
         notes.push(`库内会话恢复失败: ${err.message || err}`)
       }
@@ -1477,19 +1480,34 @@ async function commandLogDelete(flags) {
   const files = []
   for (const name of names) {
     const file = path.join(dir, name)
-    const text = await fsp.readFile(file, 'utf8').catch(() => null)
-    if (text === null) continue
-    const kept = []
-    let hit = 0
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      if (ids.has(lineId(line.trim()))) { hit++; continue }
-      kept.push(line.trim())
-    }
-    if (hit > 0) {
-      // 原子替换：直接覆盖写时若中途失败/被并发追加，整个月度日志会损坏。
+    let settled = false
+    let removedHere = 0
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const text = await fsp.readFile(file, 'utf8').catch(() => null)
+      if (text === null) { settled = true; break }
+      const kept = []
+      let hit = 0
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        if (ids.has(lineId(line.trim()))) { hit++; continue }
+        kept.push(line.trim())
+      }
+      if (hit === 0) { settled = true; break }
+      // 删除是读-改-写：写回前核对文件没有在计算期间被另一个清理进程追加。
+      // 有变化就基于最新内容重算，不能拿旧快照覆盖掉刚追加的记录。
+      const current = await fsp.readFile(file, 'utf8').catch(() => null)
+      if (current !== text) continue
+      // 原子替换：直接覆盖写时若中途失败，整个月度日志会损坏。
       await writeFileAtomic(file, kept.join('\n') + (kept.length ? '\n' : ''))
-      removed += hit
+      removedHere = hit
+      settled = true
+      break
+    }
+    if (!settled) {
+      throw new Error(`日志文件正被其他程序持续改写，已放弃删除: ${file}`)
+    }
+    if (removedHere > 0) {
+      removed += removedHere
       files.push(file)
     }
   }

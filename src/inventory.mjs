@@ -574,12 +574,26 @@ const SUPPORTED_DB_SOURCES = new Set([
   'trae-cn',
 ])
 
-async function workspaceHints(home, platform) {
+async function workspaceHints(home, platform, env = process.env) {
   const hints = new Set()
   const P = pathApi(platform)
-  const dshHome = process.env.DSH_HOME && isAbsoluteLike(process.env.DSH_HOME, platform)
-    ? process.env.DSH_HOME
+  const dshHome = env.DSH_HOME && isAbsoluteLike(env.DSH_HOME, platform)
+    ? env.DSH_HOME
     : P.join(home, '.dsh')
+  // DSH 0.4 把 workspace.json 移到 $DSH_HOME/storages/（上游 0.27.0 口径）。
+  // 整文件读（32MB 上限）：512KB 的元数据上限太小，工作区清单可能更大。
+  const dshV4 = await readJsonFull(P.join(dshHome, 'storages', 'workspace.json'))
+  if (dshV4 !== null) {
+    const strings = []
+    const visit = (node, depth = 0) => {
+      if (depth > 4 || !node) return
+      if (typeof node === 'string' && isAbsoluteLike(node, platform)) strings.push(node)
+      else if (Array.isArray(node)) node.forEach((item) => visit(item, depth + 1))
+      else if (typeof node === 'object') Object.values(node).forEach((item) => visit(item, depth + 1))
+    }
+    visit(dshV4)
+    strings.forEach((value) => hints.add(value))
+  }
   try {
     const profiles = await fsp.readdir(P.join(dshHome, 'profiles'), { withFileTypes: true })
     for (const profile of profiles) {
@@ -724,7 +738,6 @@ export function previewMessagesFromRecords(records, source, max = 8, maxChars = 
   const out = []
   const truncate = (t) => (t.length > maxChars ? t.slice(0, maxChars - 1) + '…' : t)
   for (const record of records) {
-    if (out.length >= max) break
     if (!record || typeof record !== 'object') continue
     let role = null
     let text = ''
@@ -761,7 +774,6 @@ export function previewMessagesFromRecords(records, source, max = 8, maxChars = 
         const body = contentText(message.content)
         if (!body.trim()) continue
         out.push({ role: isUser ? 'user' : 'assistant', text: truncate(body.trim()) })
-        if (out.length >= max) break
       }
       continue
     } else if (source === 'cursor') {
@@ -785,10 +797,13 @@ export function previewMessagesFromRecords(records, source, max = 8, maxChars = 
     }
     if ((role === 'user' || role === 'assistant') && text.trim()) {
       out.push({ role, text: truncate(text.trim()) })
-      if (out.length >= max) break
     }
   }
-  return out
+  const limit = Number.isFinite(max) && max >= 0 ? Math.trunc(max) : out.length
+  if (out.length <= limit) return out
+  const head = Math.ceil(limit / 2)
+  const tail = Math.floor(limit / 2)
+  return tail > 0 ? [...out.slice(0, head), ...out.slice(-tail)] : out.slice(0, head)
 }
 
 export async function buildInventory(result, { candidateIds = null, cache = null } = {}) {
